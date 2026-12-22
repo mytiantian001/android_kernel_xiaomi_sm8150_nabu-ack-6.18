@@ -1339,18 +1339,25 @@ static int qcom_slim_ngd_enable(struct qcom_slim_ngd_ctrl *ctrl, bool enable)
 		int ret, tries = 0;
 
 		do {
+			if (READ_ONCE(ctrl->in_ssr)) {
+				ret = -ENETDOWN;
+				break;
+			}
 			ret = qcom_slim_qmi_init(ctrl, false);
 			if (!ret)
 				break;
 			dev_warn(ctrl->dev, "qmi init fail (attempt %d), ret:%d\n", tries + 1, ret);
+			if (READ_ONCE(ctrl->in_ssr))
+				break;
 			msleep(1000);
-		} while (++tries < 10);
+		} while (++tries < 3);
 
 		if (ret) {
 			dev_err(ctrl->dev, "qmi init fail, ret:%d, state:%d\n",
 				ret, ctrl->state);
 			return ret;
 		}
+		WRITE_ONCE(ctrl->in_ssr, false);
 		/* controller state should be in sync with framework state */
 		complete(&ctrl->qmi.qmi_comp);
 		if (READ_ONCE(ctrl->state) == QCOM_SLIM_NGD_CTRL_DOWN)
@@ -1480,6 +1487,8 @@ static void qcom_slim_ngd_up_worker(struct work_struct *work)
 	 * the next boot.
 	 */
 	wait_for_completion_interruptible(&ctrl->qmi_up);
+	/* Give ADSP audio_pd a brief grace window to finish cold-boot init */
+	msleep(500);
 
 	mutex_lock(&ctrl->ssr_lock);
 	/* Worker can be scheduled twice (SSR + PDR); enable only when down */
@@ -1514,6 +1523,7 @@ static int qcom_slim_ngd_ssr_pdr_notify(struct qcom_slim_ngd_ctrl *ctrl,
 	}
 	case QCOM_SSR_AFTER_POWERUP:
 	case SERVREG_SERVICE_STATE_UP:
+		WRITE_ONCE(ctrl->in_ssr, false);
 		schedule_work(&ctrl->ngd_up_work);
 		break;
 	default:
