@@ -4,7 +4,7 @@
  */
 
 &remoteproc_slpi {
-	firmware-name = "qcom/sm8150/xiaomi/nabu/slpi_nb.mbn";
+	firmware-name = "qcom/sm8150/xiaomi/nabu/slpi.mbn";
 	status = "okay";
 
 	glink-edge {

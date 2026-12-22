@@ -40,8 +40,8 @@
 	 * (qcom,board-id = <0x30 0>). Keep these in sync with misc/dtbo and
 	 * docs/RECOVERY_BRINGUP.md.
 	 */
-	qcom,msm-id = <QCOM_ID_SM8150 0x20000>; /* SM8150 v2 */
-	qcom,board-id = <0 0>;
+	qcom,msm-id = <QCOM_ID_SM8150 0x20002>; /* SM8150 v2.2 */
+	qcom,board-id = <48 0>;
 
 	aliases {
 		serial0 = &uart2;
@@ -892,6 +892,15 @@
 		flash-max-microamp = <1000000>;
 		flash-max-timeout-us = <1280000>;
 	};
+};
+
+&pon {
+	mode-recovery = <0x1>;
+	mode-bootloader = <0x2>;
+	mode-fastboot = <0x2>;
+	mode-rtc = <0x3>;
+	mode-normal = <0x20>;
+	mode-panic = <0x21>;
 };
 
 &pon_pwrkey {
