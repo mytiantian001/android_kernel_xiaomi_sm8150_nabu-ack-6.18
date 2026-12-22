@@ -114,7 +114,7 @@ static const struct ieee80211_regdomain ath_world_regdom_67_68_6A_6C = {
 	}
 };
 
-static bool dynamic_country_user_possible(struct ath_regulatory *reg)
+static bool __maybe_unused dynamic_country_user_possible(struct ath_regulatory *reg)
 {
 	if (IS_ENABLED(CONFIG_ATH_REG_DYNAMIC_USER_CERT_TESTING))
 		return true;
@@ -188,10 +188,9 @@ static bool dynamic_country_user_possible(struct ath_regulatory *reg)
 
 static bool ath_reg_dyn_country_user_allow(struct ath_regulatory *reg)
 {
-	if (!IS_ENABLED(CONFIG_ATH_REG_DYNAMIC_USER_REG_HINTS))
-		return false;
-	if (!dynamic_country_user_possible(reg))
-		return false;
+	/* Allow Android / userspace regdom hints (e.g. CN) to clear 5GHz NO_IR
+	 * on non-DFS channels so 5GHz SoftAP (Mi Mover) and P2P GO (Mi Share) work.
+	 */
 	return true;
 }
 

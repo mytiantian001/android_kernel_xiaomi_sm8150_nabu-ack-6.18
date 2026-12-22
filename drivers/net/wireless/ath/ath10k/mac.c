@@ -2606,6 +2606,19 @@ static void ath10k_peer_assoc_h_vht(struct ath10k *ar,
 
 	arg->peer_vht_caps = vht_cap->cap;
 
+	/* WCN3990 HL 3.2.0 AP firmware stalls on 5GHz VHT80 with Wi-Fi 6/7 STAs
+	 * if TxBF or extended-NSS 160MHz bits are passed in peer VHT caps.
+	 */
+	if (QCA_REV_WCN3990(ar) && arvif->vdev_type == WMI_VDEV_TYPE_AP)
+		arg->peer_vht_caps &= ~(IEEE80211_VHT_CAP_SUPP_CHAN_WIDTH_MASK |
+					IEEE80211_VHT_CAP_EXT_NSS_BW_MASK |
+					IEEE80211_VHT_CAP_SU_BEAMFORMER_CAPABLE |
+					IEEE80211_VHT_CAP_SU_BEAMFORMEE_CAPABLE |
+					IEEE80211_VHT_CAP_MU_BEAMFORMER_CAPABLE |
+					IEEE80211_VHT_CAP_MU_BEAMFORMEE_CAPABLE |
+					IEEE80211_VHT_CAP_BEAMFORMEE_STS_MASK |
+					IEEE80211_VHT_CAP_SOUNDING_DIMENSIONS_MASK);
+
 	ampdu_factor = (vht_cap->cap &
 			IEEE80211_VHT_CAP_MAX_A_MPDU_LENGTH_EXPONENT_MASK) >>
 		       IEEE80211_VHT_CAP_MAX_A_MPDU_LENGTH_EXPONENT_SHIFT;
@@ -4924,6 +4937,19 @@ static struct ieee80211_sta_vht_cap ath10k_create_vht_cap(struct ath10k *ar)
 
 		vht_cap.cap |= val;
 	}
+
+	/* WCN3990 HL 3.2.0 uses WMI_TXBF_CONF_AFTER_ASSOC (STA-only), so AP/P2P GO
+	 * vdevs never configure firmware TxBF and do not support 160MHz EXT_NSS_BW.
+	 */
+	if (QCA_REV_WCN3990(ar))
+		vht_cap.cap &= ~(IEEE80211_VHT_CAP_SUPP_CHAN_WIDTH_MASK |
+				 IEEE80211_VHT_CAP_EXT_NSS_BW_MASK |
+				 IEEE80211_VHT_CAP_SU_BEAMFORMER_CAPABLE |
+				 IEEE80211_VHT_CAP_SU_BEAMFORMEE_CAPABLE |
+				 IEEE80211_VHT_CAP_MU_BEAMFORMER_CAPABLE |
+				 IEEE80211_VHT_CAP_MU_BEAMFORMEE_CAPABLE |
+				 IEEE80211_VHT_CAP_BEAMFORMEE_STS_MASK |
+				 IEEE80211_VHT_CAP_SOUNDING_DIMENSIONS_MASK);
 
 	mcs_map = 0;
 	for (i = 0; i < 8; i++) {
