@@ -88,7 +88,7 @@ static inline int32_t nvt_spi_read(struct spi_device *client, uint8_t *buf,
 	};
 
 	memset(ts->xbuf, 0, len + DUMMY_BYTES);
-	ts->xbuf[0] = buf[0];
+	memcpy(ts->xbuf, buf, len);
 
 	spi_message_init(&m);
 	spi_message_add_tail(&t, &m);
@@ -1309,7 +1309,7 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 	INIT_WORK(&ts->suspend_work, nvt_suspend_work);
 
 	mutex_lock(&ts->lock);
-	bTouchIsAwake = 1;
+	bTouchIsAwake = (ret == 0);
 	ts->pen_input_dev_enable = true;
 	if (ts->pen_support)
 		disable_pen_input_device(false);
