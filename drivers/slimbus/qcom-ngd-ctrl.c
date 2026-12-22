@@ -168,6 +168,7 @@ struct qcom_slim_ngd_ctrl {
 	void *notifier;
 	struct pdr_handle *pdr;
 	enum qcom_slim_ngd_state state;
+	bool in_ssr;
 	dma_addr_t rx_phys_base;
 	dma_addr_t tx_phys_base;
 	void *rx_base;
@@ -884,13 +885,13 @@ static int qcom_slim_ngd_xfer_msg(struct slim_controller *sctrl,
 	if (txn->msg && txn->msg->wbuf)
 		memcpy(puc, txn->msg->wbuf, txn->msg->num_bytes);
 
-	if (READ_ONCE(ctrl->state) == QCOM_SLIM_NGD_CTRL_DOWN)
-		return -ESHUTDOWN;
+	if (READ_ONCE(ctrl->in_ssr))
+		return -ENETDOWN;
 
 	mutex_lock(&ctrl->tx_lock);
-	if (READ_ONCE(ctrl->state) == QCOM_SLIM_NGD_CTRL_DOWN) {
+	if (READ_ONCE(ctrl->in_ssr)) {
 		mutex_unlock(&ctrl->tx_lock);
-		return -ESHUTDOWN;
+		return -ENETDOWN;
 	}
 	ret = qcom_slim_ngd_tx_msg_post(ctrl, pbuf, txn->rl);
 	if (ret) {
@@ -1335,7 +1336,15 @@ static int qcom_slim_ngd_runtime_resume(struct device *dev)
 static int qcom_slim_ngd_enable(struct qcom_slim_ngd_ctrl *ctrl, bool enable)
 {
 	if (enable) {
-		int ret = qcom_slim_qmi_init(ctrl, false);
+		int ret, tries = 0;
+
+		do {
+			ret = qcom_slim_qmi_init(ctrl, false);
+			if (!ret)
+				break;
+			dev_warn(ctrl->dev, "qmi init fail (attempt %d), ret:%d\n", tries + 1, ret);
+			msleep(1000);
+		} while (++tries < 10);
 
 		if (ret) {
 			dev_err(ctrl->dev, "qmi init fail, ret:%d, state:%d\n",
@@ -1344,6 +1353,8 @@ static int qcom_slim_ngd_enable(struct qcom_slim_ngd_ctrl *ctrl, bool enable)
 		}
 		/* controller state should be in sync with framework state */
 		complete(&ctrl->qmi.qmi_comp);
+		if (READ_ONCE(ctrl->state) == QCOM_SLIM_NGD_CTRL_DOWN)
+			WRITE_ONCE(ctrl->state, QCOM_SLIM_NGD_CTRL_ASLEEP);
 		if (!pm_runtime_enabled(ctrl->ctrl.dev) ||
 			 !pm_runtime_suspended(ctrl->ctrl.dev))
 			qcom_slim_ngd_runtime_resume(ctrl->ctrl.dev);
@@ -1358,6 +1369,7 @@ static int qcom_slim_ngd_enable(struct qcom_slim_ngd_ctrl *ctrl, bool enable)
 			dev_err(ctrl->dev, "error adding slim controller\n");
 			return ret;
 		}
+
 
 		dev_info(ctrl->dev, "SLIM controller Registered\n");
 	} else {
@@ -1470,7 +1482,11 @@ static void qcom_slim_ngd_up_worker(struct work_struct *work)
 	wait_for_completion_interruptible(&ctrl->qmi_up);
 
 	mutex_lock(&ctrl->ssr_lock);
-	qcom_slim_ngd_enable(ctrl, true);
+	/* Worker can be scheduled twice (SSR + PDR); enable only when down */
+	if (READ_ONCE(ctrl->state) == QCOM_SLIM_NGD_CTRL_DOWN) {
+		WRITE_ONCE(ctrl->in_ssr, false);
+		qcom_slim_ngd_enable(ctrl, true);
+	}
 	mutex_unlock(&ctrl->ssr_lock);
 }
 
@@ -1479,14 +1495,23 @@ static int qcom_slim_ngd_ssr_pdr_notify(struct qcom_slim_ngd_ctrl *ctrl,
 {
 	switch (action) {
 	case QCOM_SSR_BEFORE_SHUTDOWN:
-	case SERVREG_SERVICE_STATE_DOWN:
-		if (ctrl->state != QCOM_SLIM_NGD_CTRL_DOWN) {
+	case SERVREG_SERVICE_STATE_DOWN: {
+		bool down = false;
+
+		mutex_lock(&ctrl->tx_lock);
+		WRITE_ONCE(ctrl->in_ssr, true);
+		if (READ_ONCE(ctrl->state) != QCOM_SLIM_NGD_CTRL_DOWN) {
 			pm_runtime_get_noresume(ctrl->ctrl.dev);
 			WRITE_ONCE(ctrl->state, QCOM_SLIM_NGD_CTRL_DOWN);
+			down = true;
+		}
+		mutex_unlock(&ctrl->tx_lock);
+		if (down) {
 			qcom_slim_ngd_down(ctrl);
 			qcom_slim_ngd_exit_dma(ctrl);
 		}
 		break;
+	}
 	case QCOM_SSR_AFTER_POWERUP:
 	case SERVREG_SERVICE_STATE_UP:
 		schedule_work(&ctrl->ngd_up_work);
