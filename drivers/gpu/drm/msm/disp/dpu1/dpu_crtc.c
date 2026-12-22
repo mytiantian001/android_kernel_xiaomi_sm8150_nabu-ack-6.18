@@ -41,8 +41,15 @@
 /* timeout in ms waiting for frame done */
 #define DPU_CRTC_FRAME_DONE_TIMEOUT_MS	60
 
-#define	CONVERT_S3_15(val) \
-	(((((u64)val) & ~BIT_ULL(63)) >> 17) & GENMASK_ULL(17, 0))
+static inline u32 dpu_crtc_convert_s3_15(u64 val)
+{
+	u32 mag = (u32)((val & ~BIT_ULL(63)) >> 17) & GENMASK(16, 0);
+
+	if (val & BIT_ULL(63))
+		return (-mag) & GENMASK(17, 0);
+	return mag;
+}
+#define	CONVERT_S3_15(val)	dpu_crtc_convert_s3_15((u64)(val))
 
 static struct dpu_kms *_dpu_crtc_get_kms(struct drm_crtc *crtc)
 {
@@ -1371,7 +1378,8 @@ static struct msm_display_topology dpu_crtc_get_topology(
 	else
 		topology.num_lm = 1;
 
-	if (crtc_state->ctm)
+	if (crtc_state->ctm ||
+	    (dpu_kms->catalog->dspp_count >= topology.num_lm))
 		topology.num_dspp = topology.num_lm;
 
 	return topology;

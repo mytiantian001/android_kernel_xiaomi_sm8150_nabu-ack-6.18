@@ -184,6 +184,20 @@ static unsigned get_crtc_mask(struct drm_atomic_state *state)
 	return mask;
 }
 
+static bool msm_is_dfps_mode_change(const struct drm_display_mode *o,
+				    const struct drm_display_mode *n)
+{
+	u32 of, nf;
+	if (o->clock != n->clock || o->hdisplay != n->hdisplay ||
+	    o->hsync_start != n->hsync_start || o->hsync_end != n->hsync_end ||
+	    o->htotal != n->htotal || o->vdisplay != n->vdisplay ||
+	    o->vtotal == n->vtotal)
+		return false;
+	of = drm_mode_vrefresh(o);
+	nf = drm_mode_vrefresh(n);
+	return (of != nf) && (nf == 60 || nf == 120);
+}
+
 int msm_atomic_check(struct drm_device *dev, struct drm_atomic_state *state)
 {
 	struct msm_drm_private *priv = dev->dev_private;
@@ -210,7 +224,39 @@ int msm_atomic_check(struct drm_device *dev, struct drm_atomic_state *state)
 	if (ret)
 		return ret;
 
-	return drm_atomic_helper_check(dev, state);
+	{
+		bool orig_allow = state->allow_modeset;
+		bool has_dfps = false;
+
+		for_each_oldnew_crtc_in_state(state, crtc, old_crtc_state, new_crtc_state, i) {
+			if (old_crtc_state->active && new_crtc_state->active &&
+			    msm_is_dfps_mode_change(&old_crtc_state->mode, &new_crtc_state->mode))
+				has_dfps = true;
+		}
+		if (has_dfps)
+			state->allow_modeset = true;
+
+		ret = drm_atomic_helper_check(dev, state);
+		state->allow_modeset = orig_allow;
+		if (ret)
+			return ret;
+
+		if (has_dfps) {
+			for_each_oldnew_crtc_in_state(state, crtc, old_crtc_state, new_crtc_state, i) {
+				if (old_crtc_state->active && new_crtc_state->active &&
+				    !new_crtc_state->active_changed &&
+				    !new_crtc_state->connectors_changed &&
+				    new_crtc_state->mode_changed &&
+				    msm_is_dfps_mode_change(&old_crtc_state->mode, &new_crtc_state->mode)) {
+					new_crtc_state->mode_changed = false;
+				}
+				if (!orig_allow && drm_atomic_crtc_needs_modeset(new_crtc_state))
+					return -EINVAL;
+			}
+		}
+	}
+
+	return 0;
 }
 
 void msm_atomic_commit_tail(struct drm_atomic_state *state)
@@ -257,6 +303,21 @@ void msm_atomic_commit_tail(struct drm_atomic_state *state)
 	 * are about to flush, so the DSI timing and the DPU interface timing
 	 * land on the same frame boundary instead of one frame apart.
 	 */
+	{
+		struct drm_crtc_state *old_cs, *new_cs;
+		struct drm_crtc *c;
+		int ci;
+		for_each_oldnew_crtc_in_state(state, c, old_cs, new_cs, ci) {
+			if (!drm_atomic_crtc_needs_modeset(new_cs) &&
+			    old_cs->active && new_cs->active &&
+			    msm_is_dfps_mode_change(&old_cs->mode, &new_cs->mode)) {
+				kms->pending_dfps_fps = drm_mode_vrefresh(&new_cs->mode);
+				drm_calc_timestamping_constants(c, &new_cs->adjusted_mode);
+				async = false;
+			}
+		}
+	}
+
 	if (kms->pending_dfps_fps) {
 		u32 fps = kms->pending_dfps_fps;
 
