@@ -58,15 +58,18 @@ u64 dpu_core_perf_adjusted_mode_clk(u64 mode_clk_rate,
  * Return: returns aggregated BW for all planes in crtc.
  */
 static u64 _dpu_core_perf_calc_bw(const struct dpu_perf_cfg *perf_cfg,
-		struct drm_crtc *crtc)
+		struct drm_crtc_state *state)
 {
 	struct drm_plane *plane;
+	const struct drm_plane_state *plane_state;
 	struct dpu_plane_state *pstate;
 	u64 crtc_plane_bw = 0;
 	u32 bw_factor;
 
-	drm_atomic_crtc_for_each_plane(plane, crtc) {
-		pstate = to_dpu_plane_state(plane->state);
+	drm_atomic_crtc_state_for_each_plane_state(plane, plane_state, state) {
+		if (!plane_state)
+			continue;
+		pstate = to_dpu_plane_state(plane_state);
 		if (!pstate)
 			continue;
 
@@ -93,6 +96,7 @@ static u64 _dpu_core_perf_calc_clk(const struct dpu_perf_cfg *perf_cfg,
 		struct drm_crtc *crtc, struct drm_crtc_state *state)
 {
 	struct drm_plane *plane;
+	const struct drm_plane_state *plane_state;
 	struct dpu_plane_state *pstate;
 	struct drm_display_mode *mode;
 	u64 mode_clk;
@@ -101,8 +105,10 @@ static u64 _dpu_core_perf_calc_clk(const struct dpu_perf_cfg *perf_cfg,
 
 	mode_clk = (u64)mode->vtotal * mode->hdisplay * drm_mode_vrefresh(mode);
 
-	drm_atomic_crtc_for_each_plane(plane, crtc) {
-		pstate = to_dpu_plane_state(plane->state);
+	drm_atomic_crtc_state_for_each_plane_state(plane, plane_state, state) {
+		if (!plane_state)
+			continue;
+		pstate = to_dpu_plane_state(plane_state);
 		if (!pstate)
 			continue;
 
@@ -131,7 +137,7 @@ static void _dpu_core_perf_calc_crtc(const struct dpu_core_perf *core_perf,
 		return;
 	}
 
-	perf->bw_ctl = _dpu_core_perf_calc_bw(perf_cfg, crtc);
+	perf->bw_ctl = _dpu_core_perf_calc_bw(perf_cfg, state);
 	perf->max_per_pipe_ib = perf_cfg->min_dram_ib;
 	perf->core_clk_rate = _dpu_core_perf_calc_clk(perf_cfg, crtc, state);
 	DRM_DEBUG_ATOMIC(
@@ -143,15 +149,17 @@ static void _dpu_core_perf_calc_crtc(const struct dpu_core_perf *core_perf,
 
 static void dpu_core_perf_aggregate(struct drm_device *ddev,
 				    enum dpu_crtc_client_type curr_client_type,
-				    struct dpu_core_perf_params *perf)
+				    struct dpu_core_perf_params *perf,
+				    struct drm_crtc *check_crtc,
+				    struct drm_crtc_state *check_state)
 {
 	struct dpu_crtc_state *dpu_cstate;
 	struct drm_crtc *tmp_crtc;
 
 	drm_for_each_crtc(tmp_crtc, ddev) {
-		if (tmp_crtc->enabled &&
-		    curr_client_type == dpu_crtc_get_client_type(tmp_crtc)) {
-			dpu_cstate = to_dpu_crtc_state(tmp_crtc->state);
+		bool en = (tmp_crtc == check_crtc && check_state) ? check_state->enable : tmp_crtc->enabled;
+		if (en && curr_client_type == dpu_crtc_get_client_type(tmp_crtc)) {
+			dpu_cstate = (tmp_crtc == check_crtc && check_state) ? to_dpu_crtc_state(check_state) : to_dpu_crtc_state(tmp_crtc->state);
 
 			perf->max_per_pipe_ib = max(perf->max_per_pipe_ib,
 						    dpu_cstate->new_perf.max_per_pipe_ib);
@@ -195,7 +203,7 @@ int dpu_core_perf_crtc_check(struct drm_crtc *crtc,
 	/* obtain new values */
 	_dpu_core_perf_calc_crtc(&kms->perf, crtc, state, &dpu_cstate->new_perf);
 
-	dpu_core_perf_aggregate(crtc->dev, dpu_crtc_get_client_type(crtc), &perf);
+	dpu_core_perf_aggregate(crtc->dev, dpu_crtc_get_client_type(crtc), &perf, crtc, state);
 
 	/* convert bandwidth to kb */
 	bw = DIV_ROUND_UP_ULL(perf.bw_ctl, 1000);
@@ -235,7 +243,7 @@ static int _dpu_core_perf_crtc_update_bus(struct dpu_kms *kms,
 		avg_bw = kms->perf.fix_core_ab_vote;
 		peak_bw = kms->perf.fix_core_ib_vote;
 	} else {
-		dpu_core_perf_aggregate(crtc->dev, dpu_crtc_get_client_type(crtc), &perf);
+		dpu_core_perf_aggregate(crtc->dev, dpu_crtc_get_client_type(crtc), &perf, NULL, NULL);
 
 		avg_bw = div_u64(perf.bw_ctl, 1000); /*Bps_to_icc*/
 		peak_bw = perf.max_per_pipe_ib;
