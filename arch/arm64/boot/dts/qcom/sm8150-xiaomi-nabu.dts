@@ -885,6 +885,7 @@
 	status = "okay";
 
 	led-0 {
+		label = "flashlight";
 		function = LED_FUNCTION_FLASH;
 		color = <LED_COLOR_ID_WHITE>;
 		led-sources = <1>;

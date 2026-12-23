@@ -34,7 +34,17 @@ struct panel_info {
 	struct gpio_desc *reset_gpio;
 	struct backlight_device *backlight;
 	struct regulator *vddio;
+	bool gesture_kept_on;
 };
+
+static bool nabu_panel_gesture_wakeup;
+
+void nabu_panel_set_gesture_wakeup(bool en);
+void nabu_panel_set_gesture_wakeup(bool en)
+{
+	WRITE_ONCE(nabu_panel_gesture_wakeup, en);
+}
+EXPORT_SYMBOL_GPL(nabu_panel_set_gesture_wakeup);
 
 struct panel_desc {
 	unsigned int width_mm;
@@ -1408,10 +1418,14 @@ static int nt36523_prepare(struct drm_panel *panel)
 	struct panel_info *pinfo = to_panel_info(panel);
 	int ret;
 
-	ret = regulator_enable(pinfo->vddio);
-	if (ret) {
-		dev_err(panel->dev, "failed to enable vddio regulator: %d\n", ret);
-		return ret;
+	if (!pinfo->gesture_kept_on) {
+		ret = regulator_enable(pinfo->vddio);
+		if (ret) {
+			dev_err(panel->dev, "failed to enable vddio regulator: %d\n", ret);
+			return ret;
+		}
+	} else {
+		pinfo->gesture_kept_on = false;
 	}
 
 	nt36523_reset(pinfo);
@@ -1451,6 +1465,11 @@ static int nt36523_disable(struct drm_panel *panel)
 static int nt36523_unprepare(struct drm_panel *panel)
 {
 	struct panel_info *pinfo = to_panel_info(panel);
+
+	if (READ_ONCE(nabu_panel_gesture_wakeup)) {
+		pinfo->gesture_kept_on = true;
+		return 0;
+	}
 
 	gpiod_set_value_cansleep(pinfo->reset_gpio, 1);
 	regulator_disable(pinfo->vddio);

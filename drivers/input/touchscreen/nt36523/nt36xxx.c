@@ -51,6 +51,14 @@ uint32_t SWRST_N8_ADDR = 0; //read from dtsi
 uint32_t SPI_RD_FAST_ADDR = 0; //read from dtsi
 
 static uint8_t bTouchIsAwake = 0;
+static bool double_tap_wakeup = true;
+module_param(double_tap_wakeup, bool, 0644);
+MODULE_PARM_DESC(double_tap_wakeup, "Enable double-tap and pen-tap wakeup gesture while screen is off");
+
+#define NVT_GESTURE_DOUBLE_CLICK	15
+#define NVT_GESTURE_PEN_ONE_CLICK	25
+
+extern void nabu_panel_set_gesture_wakeup(bool en);
 
 #define POINT_DATA_LEN	65
 #define PEN_DATA_LEN	14
@@ -789,8 +797,24 @@ static irqreturn_t nvt_ts_work_func(int irq, void *data)
 
 	mutex_lock(&ts->lock);
 
-	if (!bTouchIsAwake)
+	if (!bTouchIsAwake) {
+		if (double_tap_wakeup) {
+			ret = CTP_SPI_READ(ts->client, point_data, POINT_DATA_LEN + 1);
+			if (ret >= 0) {
+				uint8_t gesture_id = (uint8_t)(point_data[1] >> 3);
+				if (gesture_id == NVT_GESTURE_DOUBLE_CLICK ||
+				    gesture_id == NVT_GESTURE_PEN_ONE_CLICK) {
+					NVT_LOG("Wakeup gesture id=%u\n", gesture_id);
+					pm_wakeup_event(&ts->client->dev, 2000);
+					input_report_key(ts->input_dev, KEY_WAKEUP, 1);
+					input_sync(ts->input_dev);
+					input_report_key(ts->input_dev, KEY_WAKEUP, 0);
+					input_sync(ts->input_dev);
+				}
+			}
+		}
 		goto out_unlock;
+	}
 
 	ret = CTP_SPI_READ(ts->client, point_data,
 			   ts->pen_support ? POINT_DATA_LEN + PEN_DATA_LEN + 1 :
@@ -1199,6 +1223,8 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 	ts->input_dev->phys = ts->phys;
 	ts->input_dev->id.bustype = BUS_SPI;
 
+	input_set_capability(ts->input_dev, EV_KEY, KEY_WAKEUP);
+
 	//---register input device---
 	ret = input_register_device(ts->input_dev);
 	if (ret) {
@@ -1310,6 +1336,8 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 
 	mutex_lock(&ts->lock);
 	bTouchIsAwake = (ret == 0);
+	device_init_wakeup(&client->dev, true);
+	nabu_panel_set_gesture_wakeup(double_tap_wakeup);
 	ts->pen_input_dev_enable = true;
 	if (ts->pen_support)
 		disable_pen_input_device(false);
@@ -1493,15 +1521,31 @@ static int32_t nvt_ts_suspend(struct device *dev)
 	bTouchIsAwake = 0;
 	mutex_unlock(&ts->lock);
 
-	/* Must run outside ts->lock to avoid AB-BA deadlock with IRQ thread */
-	nvt_irq_enable(false);
+	nabu_panel_set_gesture_wakeup(double_tap_wakeup);
+
+	if (!double_tap_wakeup) {
+		/* Must run outside ts->lock to avoid AB-BA deadlock with IRQ thread */
+		nvt_irq_enable(false);
+	}
 
 	mutex_lock(&ts->lock);
 	nvt_set_page(ts->mmap->EVENT_BUF_ADDR | EVENT_MAP_HOST_CMD);
-	/*---write command to enter "deep sleep mode"---*/
-	buf[0] = EVENT_MAP_HOST_CMD;
-	buf[1] = 0x11;
-	CTP_SPI_WRITE(ts->client, buf, 2);
+	if (double_tap_wakeup) {
+		/*---write command to enter "wakeup gesture mode"---*/
+		buf[0] = EVENT_MAP_HOST_CMD;
+		buf[1] = 0x13;
+		CTP_SPI_WRITE(ts->client, buf, 2);
+		if (!ts->irq_wake_enabled && ts->client->irq > 0) {
+			enable_irq_wake(ts->client->irq);
+			ts->irq_wake_enabled = true;
+		}
+		NVT_LOG("Enabled touch wakeup gesture (0x13)\n");
+	} else {
+		/*---write command to enter "deep sleep mode"---*/
+		buf[0] = EVENT_MAP_HOST_CMD;
+		buf[1] = 0x11;
+		CTP_SPI_WRITE(ts->client, buf, 2);
+	}
 
 	/* release all touches */
 	for (i = 0; i < ts->max_touch_num; i++) {
@@ -1548,6 +1592,11 @@ static int32_t nvt_ts_resume(struct device *dev)
 	ts->ic_state = NVT_IC_RESUME_IN;
 	mutex_unlock(&ts->lock);
 
+	if (ts->irq_wake_enabled && ts->client->irq > 0) {
+		disable_irq_wake(ts->client->irq);
+		ts->irq_wake_enabled = false;
+	}
+
 	nvt_irq_enable(false);
 
 	mutex_lock(&ts->lock);
@@ -1593,6 +1642,7 @@ static int nvt_drm_notifier_callback(struct notifier_block *self,
 				flush_workqueue(ts_data->event_wq);
 				queue_work(ts_data->event_wq,
 					   &ts_data->suspend_work);
+				flush_work(&ts_data->suspend_work);
 			}
 		} else if (event == MI_DRM_EVENT_BLANK) {
 			if (blank == MI_DRM_BLANK_UNBLANK) {
@@ -1619,6 +1669,9 @@ static int nvt_pm_prepare(struct device *dev)
 static int nvt_pm_suspend(struct device *dev)
 {
 	if (!ts)
+		return 0;
+
+	if (ts->irq_wake_enabled)
 		return 0;
 
 	WRITE_ONCE(ts->dev_pm_suspend, true);

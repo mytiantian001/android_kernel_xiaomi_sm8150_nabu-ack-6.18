@@ -102,6 +102,7 @@ struct nvt_ts_data {
 	bool pen_input_dev_enable;
 	bool wgp_stylus;
 	bool dev_pm_suspend;
+	bool irq_wake_enabled;
 	int8_t phys[32];
 	int8_t pen_phys[32];
 	uint8_t fw_ver;
