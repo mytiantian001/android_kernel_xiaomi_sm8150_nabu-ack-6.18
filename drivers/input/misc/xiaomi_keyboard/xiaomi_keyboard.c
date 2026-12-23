@@ -63,6 +63,68 @@ static ssize_t keyboard_store(struct kobject *kobj,
 
 static struct kobj_attribute keyboard_attr = __ATTR_RW(keyboard);
 
+static void keyboard_apply_state_locked(void);
+static void keyboard_pinctrl_apply_locked(bool active);
+static int xiaomi_keyboard_resetup_gpio(struct xiaomi_keyboard_platdata *pdata);
+static void xiaomi_keyboard_power_off(void);
+
+static ssize_t xiaomi_keyboard_conn_status_show(struct device *dev,
+						struct device_attribute *attr,
+						char *buf)
+{
+	bool enabled;
+
+	if (!mdata)
+		return -ENODEV;
+
+	mutex_lock(&mdata->lock);
+	enabled = mdata->user_enabled;
+	mutex_unlock(&mdata->lock);
+
+	return sysfs_emit(buf, "%d\n", enabled ? 1 : 0);
+}
+
+static ssize_t xiaomi_keyboard_conn_status_store(struct device *dev,
+						 struct device_attribute *attr,
+						 const char *buf, size_t count)
+{
+	if (!mdata)
+		return -ENODEV;
+
+	if (!strncmp(buf, "enable_keyboard", 15) || !strncmp(buf, "1", 1)) {
+		mutex_lock(&mdata->lock);
+		mdata->user_enabled = true;
+		mutex_unlock(&mdata->lock);
+		schedule_work(&mdata->state_work);
+		flush_work(&mdata->state_work);
+	} else if (!strncmp(buf, "disable_keyboard", 16) || !strncmp(buf, "0", 1)) {
+		mutex_lock(&mdata->lock);
+		mdata->user_enabled = false;
+		mutex_unlock(&mdata->lock);
+		schedule_work(&mdata->state_work);
+		flush_work(&mdata->state_work);
+	} else if (!strncmp(buf, "reset", 5) || !strncmp(buf, "host_reset", 10)) {
+		mutex_lock(&mdata->lock);
+		if (mdata->powered_on) {
+			xiaomi_keyboard_connection_change(false);
+			keyboard_pinctrl_apply_locked(false);
+			xiaomi_keyboard_resetup_gpio(mdata->pdata);
+			xiaomi_keyboard_power_off();
+			mdata->powered_on = false;
+			msleep(50);
+		}
+		mdata->user_enabled = true;
+		keyboard_apply_state_locked();
+		mutex_unlock(&mdata->lock);
+	} else {
+		return -EINVAL;
+	}
+
+	return count;
+}
+
+static DEVICE_ATTR_RW(xiaomi_keyboard_conn_status);
+
 static irqreturn_t xiaomi_keyboard_irq_func(int irq, void *data)
 {
 	struct xiaomi_keyboard_data *kbdata = data;
@@ -229,7 +291,7 @@ static void xiaomi_keyboard_power_off(void)
 
 static int xiaomi_keyboard_pm_prepare(struct device *dev)
 {
-	if (!mdata)
+	if (!dev->of_node || !mdata)
 		return 0;
 
 	/*
@@ -247,7 +309,7 @@ static int xiaomi_keyboard_pm_prepare(struct device *dev)
 
 static int xiaomi_keyboard_pm_suspend(struct device *dev)
 {
-	if (!mdata)
+	if (!dev->of_node || !mdata)
 		return 0;
 
 	mutex_lock(&mdata->lock);
@@ -265,7 +327,7 @@ static int xiaomi_keyboard_pm_suspend(struct device *dev)
 
 static int xiaomi_keyboard_pm_resume(struct device *dev)
 {
-	if (!mdata)
+	if (!dev->of_node || !mdata)
 		return 0;
 
 	mutex_lock(&mdata->lock);
@@ -282,7 +344,7 @@ static void xiaomi_keyboard_pm_complete(struct device *dev)
 {
 	bool need_work;
 
-	if (!mdata)
+	if (!dev->of_node || !mdata)
 		return;
 
 	mutex_lock(&mdata->lock);
@@ -406,6 +468,14 @@ static int xiaomi_keyboard_probe(struct platform_device *pdev)
 {
 	struct xiaomi_keyboard_platdata *pdata;
 	int ret = 0;
+
+	if (!pdev->dev.of_node) {
+		ret = device_create_file(&pdev->dev,
+					 &dev_attr_xiaomi_keyboard_conn_status);
+		if (ret)
+			MI_KB_ERR("Create alias xiaomi_keyboard_conn_status failed (%d)\n", ret);
+		return ret;
+	}
 	mdata = kzalloc(sizeof(struct xiaomi_keyboard_data), GFP_KERNEL);
 	if (!mdata) {
 		MI_KB_ERR("Alloc Memory for xiaomi_keyboard_data failed\n");
@@ -472,6 +542,9 @@ static int xiaomi_keyboard_probe(struct platform_device *pdev)
 		goto err_put_tp_kobj;
 	}
 
+	if (device_create_file(&pdev->dev, &dev_attr_xiaomi_keyboard_conn_status))
+		MI_KB_ERR("Create xiaomi_keyboard_conn_status failed\n");
+
 	return 0;
 
 err_put_tp_kobj:
@@ -520,6 +593,9 @@ static void xiaomi_keyboard_teardown(struct platform_device *pdev)
 
 static void xiaomi_keyboard_remove(struct platform_device *pdev)
 {
+	device_remove_file(&pdev->dev, &dev_attr_xiaomi_keyboard_conn_status);
+	if (!pdev->dev.of_node)
+		return;
 	xiaomi_keyboard_teardown(pdev);
 	if (mdata) {
 		mutex_destroy(&mdata->lock);
@@ -530,6 +606,8 @@ static void xiaomi_keyboard_remove(struct platform_device *pdev)
 
 static void xiaomi_keyboard_shutdown(struct platform_device *pdev)
 {
+	if (!pdev->dev.of_node)
+		return;
 	xiaomi_keyboard_teardown(pdev);
 }
 
@@ -545,6 +623,10 @@ static const struct platform_device_id xiaomi_keyboard_driver_ids[] = {
 	{
 		.name = "xiaomi-keyboard",
 		.driver_data = 0,
+	},
+	{
+		.name = "soc:xiaomi_keyboard",
+		.driver_data = 1,
 	},
 	{}
 };
@@ -562,7 +644,38 @@ static struct platform_driver xiaomi_keyboard_driver = {
 	.id_table     = xiaomi_keyboard_driver_ids,
 };
 
-module_platform_driver(xiaomi_keyboard_driver);
+static struct platform_device *xiaomi_kb_alias_pdev;
+
+static int __init xiaomi_keyboard_init(void)
+{
+	int ret;
+
+	ret = platform_driver_register(&xiaomi_keyboard_driver);
+	if (ret)
+		return ret;
+
+	xiaomi_kb_alias_pdev = platform_device_register_simple(
+		"soc:xiaomi_keyboard", PLATFORM_DEVID_NONE, NULL, 0);
+	if (IS_ERR(xiaomi_kb_alias_pdev)) {
+		MI_KB_ERR("Failed to register soc:xiaomi_keyboard alias: %ld\n",
+			  PTR_ERR(xiaomi_kb_alias_pdev));
+		xiaomi_kb_alias_pdev = NULL;
+	}
+
+	return 0;
+}
+
+static void __exit xiaomi_keyboard_exit(void)
+{
+	if (xiaomi_kb_alias_pdev) {
+		platform_device_unregister(xiaomi_kb_alias_pdev);
+		xiaomi_kb_alias_pdev = NULL;
+	}
+	platform_driver_unregister(&xiaomi_keyboard_driver);
+}
+
+module_init(xiaomi_keyboard_init);
+module_exit(xiaomi_keyboard_exit);
 
 MODULE_DESCRIPTION("Xiaomi Keyboard Control-driver");
 MODULE_AUTHOR("Tonghui Wang<wangtonghui@xiaomi.com>");
