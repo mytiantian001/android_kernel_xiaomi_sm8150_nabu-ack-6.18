@@ -1542,6 +1542,10 @@ static void smb2_status_change_work(struct work_struct *work)
 		current_ua = chip->is_smb5 ? 3000000 : DCP_CURRENT_UA;
 		break;
 	case POWER_SUPPLY_USB_TYPE_SDP:
+		/* Keep confirmed PC/hub SDP ports within USB spec to avoid
+		 * VBUS sag and hub overcurrent disconnects. */
+		current_ua = SDP_CURRENT_UA;
+		break;
 	default:
 		/* Don't throttle a misclassified wall charger down to the USB
 		 * spec 500mA on SMB5 boards. */
@@ -1565,17 +1569,11 @@ static void smb2_status_change_work(struct work_struct *work)
 	 * 5V until the pump path is wired up.
 	 */
 
-	/* SMB5: an adapter that was already attached at boot can be
-	 * mis-classified as SDP before D+/D- settle. Retry so the QC/HVDCP
-	 * handshake is performed without requiring a re-plug. */
-	if (chip->is_smb5 && charger_type == POWER_SUPPLY_USB_TYPE_SDP &&
-	    chip->apsd_retries < SMB2_APSD_MAX_RETRIES) {
-		chip->apsd_retries++;
-		schedule_delayed_work(&chip->status_change_work,
-				      msecs_to_jiffies(2000));
-	} else {
-		chip->apsd_retries = 0;
-	}
+	/* Do NOT re-run APSD once charger_type == SDP has completed: each
+	 * APSD rerun grabs dpdm_reg away from dwc3 and forcibly disconnects
+	 * active PC USB (ADB/MTP) sessions every ~2s. (-EAGAIN is already
+	 * retried above when APSD has not settled yet.) */
+	chip->apsd_retries = 0;
 
 	power_supply_changed(chip->chg_psy);
 
