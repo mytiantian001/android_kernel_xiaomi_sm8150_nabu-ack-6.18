@@ -45,6 +45,10 @@ static bool cp_force;
 module_param(cp_force, bool, 0644);
 MODULE_PARM_DESC(cp_force, "Ignore the pump capacity/temperature gates (debug)");
 
+static unsigned int cp_iin_ua = 2500000;
+module_param(cp_iin_ua, uint, 0644);
+MODULE_PARM_DESC(cp_iin_ua, "LN8000 charge pump input current limit in uA (1000000-3000000, default: 2500000)");
+
 /* clang-format off */
 #define BATTERY_CHARGER_STATUS_1			0x06
 #define BVR_INITIAL_RAMP_BIT				BIT(7)
@@ -574,6 +578,7 @@ struct smb2_chip {
 	int cp_retries;		/* pump/battery supply not up yet */
 	int cp_taper;
 	int cp_ibat_ua;
+	unsigned int cp_cur_iin_ua;
 	/* consecutive polls that wanted host, to filter dual-role transients */
 	int typec_host_votes;
 	unsigned int typec_polls;
@@ -1384,10 +1389,11 @@ static int smb2_set_current_limit(struct smb2_chip *chip, unsigned int val)
 	if (!chip->is_smb5)
 		return 0;
 
-	/* Keep the USBIN on the charge path rather than the 5V/500mA one. */
+	/* Select HC mode (>500mA), USB 2.0 500mA (USB51_MODE_BIT), or 100mA. */
 	rc = regmap_update_bits(chip->regmap, chip->base + USBIN_ICL_OPTIONS,
 				USB51_MODE_BIT | USBIN_MODE_CHG_BIT,
-				USBIN_MODE_CHG_BIT);
+				val > 500000 ? USBIN_MODE_CHG_BIT :
+				(val >= 500000 ? USB51_MODE_BIT : 0));
 	if (rc)
 		return rc;
 
@@ -2454,9 +2460,24 @@ static void smb2_otg_disable(struct smb2_chip *chip)
  * 1.4A input -> ~3.3A into the battery.  1.6A put 3.9A into the pack, above
  * the vendor's 3.6A battery limit.
  */
-#define SMB2_CP_IIN_UA		1400000
+#define SMB2_CP_IIN_MIN_UA	1000000
+#define SMB2_CP_IIN_MAX_UA	3000000
 #define SMB2_CP_VBUS_MIN_UV	7500000
-#define SMB2_CP_VBUS_MAX_UV	11000000
+#define SMB2_CP_VBUS_TARGET_MAX	10800000
+#define SMB2_CP_VBUS_MAX_UV	11500000
+#define SMB2_CP_IBAT_MAX_UA	6500000
+
+static unsigned int smb2_cp_target_iin(int temp)
+{
+	unsigned int req = clamp(cp_iin_ua, (unsigned int)SMB2_CP_IIN_MIN_UA,
+				 (unsigned int)SMB2_CP_IIN_MAX_UA);
+
+	if (temp >= 420)
+		return min(req, 1400000U);
+	if (temp >= 380)
+		return min(req, 1800000U);
+	return req;
+}
 #define SMB2_CP_TAPER_UA	300000
 #define SMB2_CP_TEMP_MIN	100		/* 10.0C */
 #define SMB2_CP_TEMP_MAX	450		/* 45.0C */
@@ -2607,8 +2628,8 @@ static int smb2_cp_start(struct smb2_chip *chip)
 		target = vbat * 2 + 700000;
 		if (target < SMB2_CP_VBUS_MIN_UV)
 			target = SMB2_CP_VBUS_MIN_UV;
-		if (target > SMB2_CP_VBUS_MAX_UV)
-			target = SMB2_CP_VBUS_MAX_UV;
+		if (target > SMB2_CP_VBUS_TARGET_MAX)
+			target = SMB2_CP_VBUS_TARGET_MAX;
 
 		/*
 		 * QC3 ramps in 200mV steps and a FORCE_9V in between upsets its
@@ -2663,10 +2684,17 @@ static int smb2_cp_start(struct smb2_chip *chip)
 	}
 
 	/* 2. configure the pump before switching it on */
-	smb2_cp_set(chip, POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
-		    SMB2_CP_VFLOAT_UV);
-	smb2_cp_set(chip, POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
-		    SMB2_CP_IIN_UA);
+	{
+		int temp = 250;
+		unsigned int iin;
+
+		smb2_batt_get(chip, POWER_SUPPLY_PROP_TEMP, &temp);
+		iin = smb2_cp_target_iin(temp);
+		smb2_cp_set(chip, POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
+			    SMB2_CP_VFLOAT_UV);
+		smb2_cp_set(chip, POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT, iin);
+		chip->cp_cur_iin_ua = iin;
+	}
 
 	/*
 	 * Mark the pump requested before disabling the buck so smb2_jeita_work
@@ -2693,7 +2721,7 @@ static int smb2_cp_start(struct smb2_chip *chip)
 	chip->cp_taper = 0;
 	power_supply_changed(chip->chg_psy);
 	dev_info(chip->dev, "cp: running, VBUS %u uV, IIN %u uA, VFLOAT %u uV\n",
-		 vbus, SMB2_CP_IIN_UA, SMB2_CP_VFLOAT_UV);
+		 vbus, chip->cp_cur_iin_ua, SMB2_CP_VFLOAT_UV);
 
 	schedule_delayed_work(&chip->cp_work,
 			      msecs_to_jiffies(SMB2_CP_POLL_MS));
@@ -2795,17 +2823,29 @@ static void smb2_cp_work(struct work_struct *work)
 		chip->cp_ibat_ua = ibat;
 
 	/* Hard protection in case the pump's own loop misbehaves. */
-	if (chip->cp_ibat_ua > 4200000) {
+	if (chip->cp_ibat_ua > SMB2_CP_IBAT_MAX_UA) {
 		dev_warn(chip->dev, "cp: battery current %d uA too high\n",
 			 chip->cp_ibat_ua);
 		smb2_cp_stop(chip, "over-current");
 		return;
 	}
 
-	if (!smb2_batt_get(chip, POWER_SUPPLY_PROP_TEMP, &temp) &&
-	    (temp < SMB2_CP_TEMP_MIN || temp > SMB2_CP_TEMP_MAX)) {
-		smb2_cp_stop(chip, "battery temperature");
-		goto retry_later;
+	if (!smb2_batt_get(chip, POWER_SUPPLY_PROP_TEMP, &temp)) {
+		unsigned int want_iin;
+
+		if (temp < SMB2_CP_TEMP_MIN || temp > SMB2_CP_TEMP_MAX) {
+			smb2_cp_stop(chip, "battery temperature");
+			goto retry_later;
+		}
+		want_iin = smb2_cp_target_iin(temp);
+		if (want_iin != chip->cp_cur_iin_ua) {
+			smb2_cp_set(chip, POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
+				    want_iin);
+			chip->cp_cur_iin_ua = want_iin;
+			power_supply_changed(chip->chg_psy);
+			dev_info(chip->dev, "cp: adjusted IIN to %u uA (temp %d.%d C)\n",
+				 want_iin, temp / 10, abs(temp % 10));
+		}
 	}
 	if (!smb2_batt_get(chip, POWER_SUPPLY_PROP_CAPACITY, &cap) &&
 	    cap >= 92) {
