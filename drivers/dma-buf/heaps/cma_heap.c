@@ -397,6 +397,19 @@ static int __init __add_cma_heap(struct cma *cma, const char *name)
 	return 0;
 }
 
+
+static int __init add_qseecom_cma_heap(struct cma *cma, void *data)
+{
+	const char *name = cma_get_name(cma);
+	if (!name)
+		return 0;
+	if (!strncmp(name, "qseecom_region", 14) || !strncmp(name, "memory@9e400000", 15))
+		__add_cma_heap(cma, "qcom,qseecom");
+	else if (!strncmp(name, "qseecom_ta_region", 17))
+		__add_cma_heap(cma, "qcom,qseecom-ta");
+	return 0;
+}
+
 static int __init add_default_cma_heap(void)
 {
 	struct cma *default_cma = dev_get_cma_area(NULL);
@@ -423,6 +436,7 @@ static int __init add_default_cma_heap(void)
 				ERR_PTR(ret));
 	}
 
+	cma_for_each_area(add_qseecom_cma_heap, NULL);
 	return 0;
 }
 module_init(add_default_cma_heap);

@@ -181,4 +181,7 @@ int qcom_scm_qtee_invoke_smc(phys_addr_t inbuf, size_t inbuf_size,
 int qcom_scm_qtee_callback_response(phys_addr_t buf, size_t buf_size,
 				    u64 *result, u64 *response_type);
 
+int qcom_scm_legacy_call2(u32 cmd_id, u32 arginfo, const u64 *args, u64 *ret);
+int qcom_scm_legacy_is_call_available(u32 svc_id, u32 cmd_id);
+
 #endif

@@ -2469,6 +2469,40 @@ static const struct of_device_id qcom_scm_dt_match[] = {
 	{ .compatible = "qcom,scm-msm8996" },
 	{}
 };
+
+int qcom_scm_legacy_call2(u32 cmd_id, u32 arginfo, const u64 *args, u64 *ret)
+{
+	struct qcom_scm_desc desc = {
+		.owner = (cmd_id >> 24) & 0x3f,
+		.svc = (cmd_id >> 8) & 0xff,
+		.cmd = cmd_id & 0xff,
+		.arginfo = arginfo,
+	};
+	struct qcom_scm_res res = { 0 };
+	int status;
+
+	if (!__scm)
+		return -EPROBE_DEFER;
+
+	memcpy(desc.args, args, sizeof(desc.args));
+	status = qcom_scm_call(__scm->dev, &desc, &res);
+	if (ret) {
+		ret[0] = res.result[0];
+		ret[1] = res.result[1];
+		ret[2] = res.result[2];
+	}
+	return status;
+}
+EXPORT_SYMBOL_GPL(qcom_scm_legacy_call2);
+
+int qcom_scm_legacy_is_call_available(u32 svc_id, u32 cmd_id)
+{
+	if (!__scm)
+		return -EPROBE_DEFER;
+	return __qcom_scm_is_call_available(__scm->dev, svc_id, cmd_id);
+}
+EXPORT_SYMBOL_GPL(qcom_scm_legacy_is_call_available);
+
 MODULE_DEVICE_TABLE(of, qcom_scm_dt_match);
 
 static struct platform_driver qcom_scm_driver = {

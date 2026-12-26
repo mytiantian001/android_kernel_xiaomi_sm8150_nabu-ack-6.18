@@ -131,6 +131,14 @@
 			no-map;
 		};
 
+		qseecom_ta_mem: qseecom_ta_region {
+			compatible = "shared-dma-pool";
+			alloc-ranges = <0x0 0x00000000 0x0 0xffffffff>;
+			reusable;
+			alignment = <0x0 0x400000>;
+			size = <0x0 0x1000000>;
+		};
+
 		/* Stock ABL looks this up via the __symbols__ alias below. */
 		cont_splash_region: cont_splash_region {
 			reg = <0x0 0x9c000000 0x0 0x2400000>;
@@ -372,6 +380,11 @@
 			};
 		};
 	};
+	xiaomi_touch {
+		compatible = "xiaomi-touch";
+		touch,name = "xiaomi-touch";
+	};
+
 };
 
 &apps_rsc {
@@ -1000,6 +1013,9 @@
 		novatek,spi-rd-fast-addr = <0x03F310>;
 
 		firmware-name = "novatek/novatek_nt36523_fw.bin";
+		novatek,touch-game-param-config1 = <2 2 1 2 1>;
+		novatek,touch-game-param-config2 = <2 2 2 2 1>;
+		novatek,touch-game-param-config3 = <2 2 3 2 1>;
 	};
 };
 
@@ -1528,4 +1544,37 @@
 
 &ice {
 	status = "okay";
+};
+
+&qseecom_mem {
+	compatible = "shared-dma-pool";
+	/delete-property/ no-map;
+	reusable;
+};
+
+&soc {
+	qcom_seecom: qseecom@87900000 {
+		compatible = "qcom,qseecom";
+		reg = <0x0 0x87900000 0x0 0x3e00000>;
+		reg-names = "secapp-region";
+		memory-region = <&qseecom_mem>;
+		qcom,hlos-num-ce-hw-instances = <1>;
+		qcom,hlos-ce-hw-instance = <0>;
+		qcom,qsee-ce-hw-instance = <0>;
+		qcom,disk-encrypt-pipe-pair = <2>;
+		qcom,no-clock-support;
+		qcom,appsbl-qseecom-support;
+		qcom,commonlib64-loaded-by-uefi;
+		qcom,qsee-reentrancy-support = <2>;
+		interconnects = <&aggre2_noc MASTER_CRYPTO_CORE_0 0 &mc_virt SLAVE_EBI_CH0 0>;
+		interconnect-names = "memory";
+		clocks = <&gcc GCC_PRNG_AHB_CLK>;
+		clock-names = "prng_ahb";
+	};
+
+	qcom_smcinvoke: smcinvoke@87900000 {
+		compatible = "qcom,smcinvoke";
+		reg = <0x0 0x87900000 0x0 0x3e00000>;
+		reg-names = "secapp-region";
+	};
 };

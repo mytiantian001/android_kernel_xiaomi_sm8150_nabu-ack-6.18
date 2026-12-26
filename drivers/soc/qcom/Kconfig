@@ -295,6 +295,10 @@ config QCOM_PBS
 	  This module provides the APIs to the client drivers that wants to send the
 	  PBS trigger event to the PBS RAM.
 
+config QCOM_SMCINVOKE
+	tristate "Qualcomm SMCInvoke driver"
+	depends on QCOM_SCM && QSEECOM
+
 endmenu
 
 config QCOM_UBWC_CONFIG
