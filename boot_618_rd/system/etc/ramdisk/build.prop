@@ -1,0 +1,23 @@
+####################################
+# from generate-common-build-props
+# These properties identify this partition image.
+####################################
+ro.product.bootimage.brand=Dell
+ro.product.bootimage.device=mica
+ro.product.bootimage.manufacturer=Dell
+ro.product.bootimage.model=XPS Googlebook
+ro.product.bootimage.name=mica
+ro.bootimage.build.date=Mon Nov 30 17:41:31 UTC 2026
+ro.bootimage.build.date.utc=1796060491
+ro.bootimage.build.fingerprint=Dell/mica/mica:17/CL3B.260622.301.R2/17068098:user/release-keys
+ro.bootimage.build.id=CL3B.260622.301.R2
+ro.bootimage.build.uuid=y-gUKYMq1VoHz29dXaIOlgR9IbshH9Zpt2bBVcmdIj0
+ro.bootimage.build.tags=release-keys
+ro.bootimage.build.type=user
+ro.bootimage.build.version.incremental=17068098
+ro.bootimage.build.version.release=17
+ro.bootimage.build.version.release_or_codename=17
+ro.bootimage.build.version.sdk=37
+ro.bootimage.build.version.sdk_full=37.1
+# end of file
+
