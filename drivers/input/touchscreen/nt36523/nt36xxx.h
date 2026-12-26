@@ -88,6 +88,12 @@ struct nvt_ts_data {
 	struct work_struct suspend_work;
 	struct work_struct resume_work;
 	struct work_struct wdt_recovery_work;
+#ifdef CONFIG_TOUCHSCREEN_XIAOMI_TOUCHFEATURE
+	struct workqueue_struct *set_touchfeature_wq;
+	struct work_struct set_touchfeature_work;
+	uint32_t gamemode_config[3][5];
+	int palm_sensor_switch;
+#endif
 	struct completion dev_pm_suspend_completion;
 #ifdef CONFIG_DRM
 	struct notifier_block drm_notif;

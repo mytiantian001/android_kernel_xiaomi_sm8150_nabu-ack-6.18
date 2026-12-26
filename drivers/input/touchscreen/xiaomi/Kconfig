@@ -1,0 +1,14 @@
+config TOUCHSCREEN_XIAOMI_TOUCHFEATURE
+	tristate "Xiaomi Touch Feature"
+	depends on INPUT_TOUCHSCREEN
+	help
+	  Say Y here to enable Xiaomi Touch Feature (/dev/xiaomi-touch and
+	  /sys/class/touch/touch_dev).
+
+config TOUCHSCREEN_SUPPORT_NEW_GAME_MODE
+	bool "Xiaomi Touch New Game Mode"
+	depends on TOUCHSCREEN_XIAOMI_TOUCHFEATURE
+	default y
+	help
+	  Enable aim sensitivity, tap stability, and expert mode indices in
+	  Xiaomi Touch Feature.
