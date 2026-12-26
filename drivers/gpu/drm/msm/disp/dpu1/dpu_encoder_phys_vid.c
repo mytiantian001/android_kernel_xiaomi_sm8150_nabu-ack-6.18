@@ -297,19 +297,20 @@ static void dpu_encoder_phys_vid_setup_timing_engine(
 	drm_mode_to_intf_timing_params(phys_enc, &mode, &timing_params);
 
 	/*
-	 * dfps: the extra blanking goes into VFP instead of changing the
-	 * pixel clock, so the INTF vsync period (and with it the frame rate the
-	 * whole pipeline runs at) follows whatever the DSI side was asked for.
+	 * Full modeset: &mode already carries the exact target vtotal
+	 * (2758 for 120 Hz, 5516 for 60 Hz). Sync dfps_cur_fps to it and
+	 * avoid double-stretching VFP (which halved 60 Hz wakeups to 40 Hz
+	 * or forced 120 Hz wakeups back to 60 Hz).
 	 */
-	if (phys_enc->dfps_base_fps &&
-	    phys_enc->dfps_cur_fps != phys_enc->dfps_base_fps) {
-		u32 dfps_vtotal;
-
-		dfps_vtotal = DIV_ROUND_CLOSEST_ULL(
-			(u64)phys_enc->dfps_base_vtotal *
-			phys_enc->dfps_base_fps, phys_enc->dfps_cur_fps);
-		timing_params.v_front_porch +=
-			dfps_vtotal - phys_enc->dfps_base_vtotal;
+	{
+		u32 vrefresh = drm_mode_vrefresh(&mode);
+		if (vrefresh == 60 || vrefresh == 120) {
+			if (!phys_enc->dfps_base_fps) {
+				phys_enc->dfps_base_fps = 120;
+				phys_enc->dfps_base_vtotal = 2758;
+			}
+			phys_enc->dfps_cur_fps = vrefresh;
+		}
 	}
 
 	fmt = mdp_get_format(&phys_enc->dpu_kms->base, fmt_fourcc, 0);

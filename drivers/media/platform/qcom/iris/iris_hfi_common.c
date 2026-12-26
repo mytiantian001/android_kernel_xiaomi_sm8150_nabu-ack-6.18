@@ -16,7 +16,7 @@
  * VPU5 idle power collapse, driven by pc_work. Enabled by default; set
  * power_collapse=N to pin the VPU powered.
  */
-static bool power_collapse = true;
+static bool power_collapse = false;
 module_param(power_collapse, bool, 0644);
 MODULE_PARM_DESC(power_collapse,
 		 "Allow SM8150 VPU5 idle power collapse (default Y)");

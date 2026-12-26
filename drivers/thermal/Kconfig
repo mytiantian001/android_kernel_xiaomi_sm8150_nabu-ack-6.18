@@ -518,3 +518,10 @@ config LOONGSON2_THERMAL
 	  temperature threshold, the interrupt will occur.
 
 endif
+
+config MI_THERMAL_INTERFACE
+	tristate "Xiaomi thermal_message sysfs interface"
+	depends on THERMAL
+	default m
+	help
+	  Provides /sys/class/thermal/thermal_message/* sysfs nodes for HyperOS ThermalResourceMonitor.

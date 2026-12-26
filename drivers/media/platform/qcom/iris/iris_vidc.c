@@ -25,7 +25,7 @@
 #define STEP_WIDTH 1
 #define STEP_HEIGHT 1
 
-static bool allow_fw_boot;
+static bool allow_fw_boot = true;
 module_param(allow_fw_boot, bool, 0644);
 MODULE_PARM_DESC(allow_fw_boot,
 		 "Allow opening legacy VPU5 video nodes to boot the Iris firmware");

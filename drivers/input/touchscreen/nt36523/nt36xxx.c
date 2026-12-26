@@ -57,8 +57,17 @@ MODULE_PARM_DESC(double_tap_wakeup, "Enable double-tap and pen-tap wakeup gestur
 
 #define NVT_GESTURE_DOUBLE_CLICK	15
 #define NVT_GESTURE_PEN_ONE_CLICK	25
+#define NVT_GESTURE_DATA_PROTOCOL	30
+#define NVT_FUNCPAGE_GESTURE		1
+
+static const char * const nvt_fw_modes[] = {
+	"novatek/novatek_nt36523_fw.bin",
+	"novatek/novatek_nt36523_k82_fw01.bin",
+	"novatek/novatek_nt36523_k82_fw01_pen.bin",
+};
 
 extern void nabu_panel_set_gesture_wakeup(bool en);
+extern void nabu_panel_resync_pen(void);
 
 #define POINT_DATA_LEN	65
 #define PEN_DATA_LEN	14
@@ -802,6 +811,13 @@ static irqreturn_t nvt_ts_work_func(int irq, void *data)
 			ret = CTP_SPI_READ(ts->client, point_data, POINT_DATA_LEN + 1);
 			if (ret >= 0) {
 				uint8_t gesture_id = (uint8_t)(point_data[1] >> 3);
+				uint8_t func_type = point_data[2];
+				uint8_t func_id = point_data[3];
+
+				if (gesture_id == NVT_GESTURE_DATA_PROTOCOL &&
+				    func_type == NVT_FUNCPAGE_GESTURE)
+					gesture_id = func_id;
+
 				if (gesture_id == NVT_GESTURE_DOUBLE_CLICK ||
 				    gesture_id == NVT_GESTURE_PEN_ONE_CLICK) {
 					NVT_LOG("Wakeup gesture id=%u\n", gesture_id);
@@ -838,13 +854,22 @@ static irqreturn_t nvt_ts_work_func(int irq, void *data)
 		if (!bTouchIsAwake)
 			goto out_unlock;
 
+		for (i = 0; i < ts->max_touch_num; i++) {
+			input_mt_slot(ts->input_dev, i);
+			input_report_abs(ts->input_dev, ABS_MT_TOUCH_MAJOR, 0);
+			input_report_abs(ts->input_dev, ABS_MT_PRESSURE, 0);
+			input_mt_report_slot_state(ts->input_dev,
+						   MT_TOOL_FINGER, false);
+		}
+		input_report_key(ts->input_dev, BTN_TOUCH, 0);
+		input_sync(ts->input_dev);
+		release_pen_event();
+
 		if (point_data[1] == 0xFD) {
 			NVT_ERR("Dump FW history:\n");
 			nvt_dump_fw_history();
 		}
-		nvt_update_firmware(ts->fw_name);
-		if (ts->pen_support && !ts->pen_input_dev_enable)
-			disable_pen_input_device(true);
+		queue_work(ts->event_wq, &ts->wdt_recovery_work);
 		goto out_unlock;
 	}
 
@@ -1065,6 +1090,134 @@ static ssize_t pen_store(struct kobject *kobj, struct kobj_attribute *attr,
 }
 
 static struct kobj_attribute pen_attr = __ATTR_RW(pen);
+
+static ssize_t fw_mode_show(struct kobject *kobj, struct kobj_attribute *attr,
+			    char *buf)
+{
+	uint8_t mode;
+
+	if (!ts)
+		return -ENODEV;
+
+	mutex_lock(&ts->lock);
+	mode = ts->fw_mode;
+	mutex_unlock(&ts->lock);
+
+	return sysfs_emit(buf, "%u\n", mode);
+}
+
+static ssize_t fw_mode_store(struct kobject *kobj, struct kobj_attribute *attr,
+			     const char *buf, size_t count)
+{
+	u8 mode;
+	int32_t ret;
+	const char *fw_name;
+
+	if (!ts)
+		return -ENODEV;
+
+	if (kstrtou8(buf, 10, &mode) || mode >= ARRAY_SIZE(nvt_fw_modes))
+		return -EINVAL;
+
+	mutex_lock(&ts->lock);
+	if (ts->fw_mode == mode) {
+		mutex_unlock(&ts->lock);
+		return count;
+	}
+	ts->fw_mode = mode;
+	ts->fw_name = nvt_fw_modes[mode];
+	fw_name = ts->fw_name;
+
+	if (!bTouchIsAwake || READ_ONCE(ts->dev_pm_suspend)) {
+		NVT_LOG("Queued touch fw_mode=%u (%s) for next resume\n",
+			mode, fw_name);
+		mutex_unlock(&ts->lock);
+		return count;
+	}
+	mutex_unlock(&ts->lock);
+
+	nvt_irq_enable(false);
+
+	mutex_lock(&ts->lock);
+	ret = nvt_update_firmware(fw_name);
+	if (ret) {
+		NVT_ERR("fw_mode=%u update firmware (%s) failed (%d)\n",
+			mode, fw_name, ret);
+	} else {
+		ret = nvt_check_fw_reset_state(RESET_STATE_REK);
+		if (ret)
+			NVT_ERR("fw_mode=%u reset-state check failed (%d)\n",
+				mode, ret);
+		if (ts->pen_support)
+			disable_pen_input_device(!ts->pen_input_dev_enable);
+		NVT_LOG("Switched touch fw_mode=%u (%s), fw_ver=0x%02X\n",
+			mode, fw_name, ts->fw_ver);
+	}
+	mutex_unlock(&ts->lock);
+
+	nvt_irq_enable(true);
+
+	return ret ? ret : count;
+}
+
+static struct kobj_attribute fw_mode_attr = __ATTR_RW(fw_mode);
+
+static ssize_t double_tap_show(struct kobject *kobj,
+			       struct kobj_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%d\n", double_tap_wakeup ? 1 : 0);
+}
+
+static ssize_t double_tap_store(struct kobject *kobj,
+				struct kobj_attribute *attr,
+				const char *buf, size_t count)
+{
+	bool enable;
+
+	if (kstrtobool(buf, &enable))
+		return -EINVAL;
+
+	double_tap_wakeup = enable;
+	nabu_panel_set_gesture_wakeup(enable);
+	NVT_LOG("double_tap_wakeup set to %d\n", enable ? 1 : 0);
+
+	return count;
+}
+
+static struct kobj_attribute double_tap_attr = __ATTR_RW(double_tap);
+
+static void nvt_wdt_recovery_work(struct work_struct *work)
+{
+	int32_t ret;
+
+	if (!ts)
+		return;
+
+	nvt_irq_enable(false);
+	nabu_panel_resync_pen();
+
+	mutex_lock(&ts->lock);
+	if (!bTouchIsAwake || READ_ONCE(ts->dev_pm_suspend)) {
+		mutex_unlock(&ts->lock);
+		if (bTouchIsAwake || double_tap_wakeup)
+			nvt_irq_enable(true);
+		return;
+	}
+
+	ret = nvt_update_firmware(ts->fw_name);
+	if (ret) {
+		NVT_ERR("WDT recovery firmware download failed (%d)\n", ret);
+	} else {
+		ret = nvt_check_fw_reset_state(RESET_STATE_REK);
+		if (ret)
+			NVT_ERR("WDT recovery reset-state check failed (%d)\n", ret);
+		if (ts->pen_support)
+			disable_pen_input_device(!ts->pen_input_dev_enable);
+	}
+	mutex_unlock(&ts->lock);
+
+	nvt_irq_enable(true);
+}
 
 static void nvt_suspend_work(struct work_struct *work)
 {
@@ -1333,6 +1486,7 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 	}
 	INIT_WORK(&ts->resume_work, nvt_resume_work);
 	INIT_WORK(&ts->suspend_work, nvt_suspend_work);
+	INIT_WORK(&ts->wdt_recovery_work, nvt_wdt_recovery_work);
 
 	mutex_lock(&ts->lock);
 	bTouchIsAwake = (ret == 0);
@@ -1352,15 +1506,17 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 	}
 #endif
 
-	if (ts->pen_support) {
-		ts->tp_kobj = touchpanel_sysfs_get();
-		if (!ts->tp_kobj) {
-			NVT_ERR("failed to get /sys/touchpanel kobject\n");
-		} else if (sysfs_create_file(ts->tp_kobj, &pen_attr.attr)) {
+	ts->tp_kobj = touchpanel_sysfs_get();
+	if (!ts->tp_kobj) {
+		NVT_ERR("failed to get /sys/touchpanel kobject\n");
+	} else {
+		if (ts->pen_support &&
+		    sysfs_create_file(ts->tp_kobj, &pen_attr.attr))
 			NVT_ERR("failed to create /sys/touchpanel/pen\n");
-			touchpanel_sysfs_put(ts->tp_kobj);
-			ts->tp_kobj = NULL;
-		}
+		if (sysfs_create_file(ts->tp_kobj, &fw_mode_attr.attr))
+			NVT_ERR("failed to create /sys/touchpanel/fw_mode\n");
+		if (sysfs_create_file(ts->tp_kobj, &double_tap_attr.attr))
+			NVT_ERR("failed to create /sys/touchpanel/double_tap\n");
 	}
 
 	NVT_LOG("end\n");
@@ -1435,7 +1591,10 @@ static void nvt_ts_remove(struct spi_device *client)
 	NVT_LOG("Removing driver...\n");
 
 	if (ts->tp_kobj) {
-		sysfs_remove_file(ts->tp_kobj, &pen_attr.attr);
+		sysfs_remove_file(ts->tp_kobj, &double_tap_attr.attr);
+		sysfs_remove_file(ts->tp_kobj, &fw_mode_attr.attr);
+		if (ts->pen_support)
+			sysfs_remove_file(ts->tp_kobj, &pen_attr.attr);
 		touchpanel_sysfs_put(ts->tp_kobj);
 		ts->tp_kobj = NULL;
 	}
@@ -1482,7 +1641,10 @@ static void nvt_ts_shutdown(struct spi_device *client)
 	NVT_LOG("Shutdown driver...\n");
 
 	if (ts->tp_kobj) {
-		sysfs_remove_file(ts->tp_kobj, &pen_attr.attr);
+		sysfs_remove_file(ts->tp_kobj, &double_tap_attr.attr);
+		sysfs_remove_file(ts->tp_kobj, &fw_mode_attr.attr);
+		if (ts->pen_support)
+			sysfs_remove_file(ts->tp_kobj, &pen_attr.attr);
 		touchpanel_sysfs_put(ts->tp_kobj);
 		ts->tp_kobj = NULL;
 	}
@@ -1529,12 +1691,15 @@ static int32_t nvt_ts_suspend(struct device *dev)
 	}
 
 	mutex_lock(&ts->lock);
+	if (double_tap_wakeup && ts->pen_support && ts->pen_input_dev_enable)
+		disable_pen_input_device(true);
 	nvt_set_page(ts->mmap->EVENT_BUF_ADDR | EVENT_MAP_HOST_CMD);
 	if (double_tap_wakeup) {
 		/*---write command to enter "wakeup gesture mode"---*/
 		buf[0] = EVENT_MAP_HOST_CMD;
 		buf[1] = 0x13;
 		CTP_SPI_WRITE(ts->client, buf, 2);
+		msleep(20);
 		if (!ts->irq_wake_enabled && ts->client->irq > 0) {
 			enable_irq_wake(ts->client->irq);
 			ts->irq_wake_enabled = true;

@@ -1935,15 +1935,27 @@ int msm_dsi_host_send_cmd_batch(struct mipi_dsi_host *host,
 		 * trip the touch firmware watchdog.
 		 */
 		if (msm_host->mode) {
-			int line, guard = 4000;
+			int line, guard = 8000;
+			int vdisp = msm_host->mode->vdisplay;
 
+			/*
+			 * Fire inside vertical blanking with >=150us margin
+			 * before active line 0:
+			 *  - 120 Hz (vtotal 2758): lines 2560..2700
+			 *  -  60 Hz (vtotal 5516): lines 2560..2700 or 2759..5400
+			 * A wide blanking window avoids missing the current
+			 * 60 Hz blanking interval (which stalled ~17ms and
+			 * caused a 1-frame flash on 60 -> 120 Hz) while never
+			 * firing in active scan (0..2559).
+			 */
 			while (guard--) {
 				line = msm_dpu_dfps_line_count();
 				if (line < 0)
 					break;
-				if (line >= msm_host->mode->vdisplay)
+				if ((line >= vdisp && line <= vdisp + 140) ||
+				    (line > 2758 && line < 5400))
 					break;
-				udelay(10);
+				udelay(5);
 			}
 		}
 
@@ -3019,6 +3031,8 @@ int msm_dsi_host_dfps_update(struct mipi_dsi_host *host, u32 new_fps,
 	 * at the new value the branch either applies the right offset (going
 	 * down) or stays out of the way (going back to the base rate).
 	 */
+	u32 old_fps = msm_host->dfps_cur_fps;
+
 	msm_host->dfps_cur_fps = new_fps;
 
 	mode->vtotal = new_vtotal;
@@ -3056,7 +3070,7 @@ int msm_dsi_host_dfps_update(struct mipi_dsi_host *host, u32 new_fps,
 	mutex_unlock(&msm_host->dev_mutex);
 
 	pr_info("dsi%d: dfps %u -> %u Hz (vtotal %u -> %u)\n",
-		msm_host->id, base_fps, new_fps, base_vtotal, new_vtotal);
+		msm_host->id, old_fps, new_fps, base_vtotal, new_vtotal);
 
 	return 0;
 }
@@ -3208,16 +3222,17 @@ int msm_dsi_host_set_display_mode(struct mipi_dsi_host *host,
 	}
 
 	/*
-	 * Deliberately do NOT re-sync dfps_cur_fps from the new mode here.
-	 * The DRM core re-duplicates the mode on every atomic check, and the
-	 * mode it hands back carries the panel's base rate (120 Hz) even while
-	 * dfps has the hardware running at 60 Hz.  Copying vrefresh into
-	 * dfps_cur_fps would therefore silently reset the dfps state, and the
-	 * next `echo 120` would be treated as a no-op (measured on hardware:
-	 * the 60 -> 120 request never reached msm_dsi_host_dfps_update).
-	 * dsi_timing_setup() re-applies the dfps offset from dfps_cur_fps, so
-	 * the mode copy does not need to carry it.
+	 * Full modeset (boot / screen-wake / explicit mode switch): sync
+	 * dfps_cur_fps to the mode DRM is actually programming so waking into
+	 * 120 Hz after sleeping at 60 Hz does not force 60 Hz timing back on.
+	 * Pure DFPS commits bypass mode_set and go through
+	 * msm_dsi_host_dfps_update() directly.
 	 */
+	{
+		u32 vrefresh = drm_mode_vrefresh(mode);
+		if (vrefresh == 60 || vrefresh == 120)
+			msm_host->dfps_cur_fps = vrefresh;
+	}
 
 	return 0;
 }

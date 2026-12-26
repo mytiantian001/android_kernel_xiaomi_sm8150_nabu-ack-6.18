@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config MI_MILLET
+	tristate "Xiaomi Millet process freezer and monitor modules"
+	depends on CGROUP_FREEZER && ANDROID_VENDOR_HOOKS
+	help
+	  Build the Xiaomi Millet process freezer and monitor modules
+	  (millet_core, millet_hs, millet_pkg, millet_sig,
+	  millet_oem_cgroup, binder_gki, millet_binder).

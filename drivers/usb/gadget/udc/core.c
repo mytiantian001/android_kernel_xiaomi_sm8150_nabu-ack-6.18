@@ -1121,8 +1121,13 @@ static void usb_gadget_state_work(struct work_struct *work)
 	struct usb_gadget *gadget = work_to_gadget(work);
 	struct usb_udc *udc = gadget->udc;
 
-	if (udc)
+	if (udc) {
+		if (gadget->state == USB_STATE_CONFIGURED)
+			pm_stay_awake(&udc->dev);
+		else
+			pm_relax(&udc->dev);
 		sysfs_notify(&udc->dev.kobj, NULL, "state");
+	}
 }
 
 void usb_gadget_set_state(struct usb_gadget *gadget,
@@ -1443,6 +1448,8 @@ int usb_add_gadget(struct usb_gadget *gadget)
 	if (ret)
 		goto err_unlist_udc;
 
+	device_init_wakeup(&udc->dev, true);
+
 	usb_gadget_set_state(gadget, USB_STATE_NOTATTACHED);
 	udc->vbus = true;
 
@@ -1471,6 +1478,8 @@ int usb_add_gadget(struct usb_gadget *gadget)
 
  err_del_udc:
 	flush_work(&gadget->work);
+	pm_relax(&udc->dev);
+	device_init_wakeup(&udc->dev, false);
 	device_del(&udc->dev);
 
  err_unlist_udc:

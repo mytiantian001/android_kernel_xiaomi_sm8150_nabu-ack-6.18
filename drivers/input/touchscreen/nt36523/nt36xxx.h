@@ -87,12 +87,14 @@ struct nvt_ts_data {
 	struct workqueue_struct *event_wq;
 	struct work_struct suspend_work;
 	struct work_struct resume_work;
+	struct work_struct wdt_recovery_work;
 	struct completion dev_pm_suspend_completion;
 #ifdef CONFIG_DRM
 	struct notifier_block drm_notif;
 #endif
 	const struct nvt_ts_mem_map *mmap;
 	const char *fw_name;
+	uint8_t fw_mode;
 	int ic_state;
 	int db_wakeup;
 	int gesture_command_delayed;

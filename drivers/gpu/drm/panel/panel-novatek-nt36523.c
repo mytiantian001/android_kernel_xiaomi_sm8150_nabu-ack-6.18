@@ -161,6 +161,23 @@ static int nabu_sync_pen_fps(u32 fps)
 	return ret;
 }
 
+void nabu_panel_resync_pen(void);
+void nabu_panel_resync_pen(void)
+{
+	struct panel_info *pinfo = nabu_sync_panel;
+	u32 fps;
+
+	if (!pinfo || !pinfo->dsi[0] || !pinfo->dsi[0]->host)
+		return;
+
+	fps = msm_dsi_host_dfps_get_fps(pinfo->dsi[0]->host);
+	if (fps != 120 && fps != 60)
+		fps = 120;
+
+	nabu_sync_pen_fps(fps);
+}
+EXPORT_SYMBOL_GPL(nabu_panel_resync_pen);
+
 /*
  * Re-apply the touch sync period without going through the VFP scheduler.
  * Called from the panel init sequence, where the video engine is not running

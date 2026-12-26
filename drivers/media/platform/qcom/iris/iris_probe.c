@@ -522,6 +522,8 @@ static int __maybe_unused iris_pm_sleep_suspend(struct device *dev)
 	struct iris_core *core = dev_get_drvdata(dev);
 
 	if (core->iris_platform_data->legacy_vpu5) {
+		/* Avoid SM8150 PAS shutdown/re-boot CPU hard lockup */
+		return 0;
 		bool should_deinit = false;
 
 		cancel_delayed_work_sync(&core->pc_work);
