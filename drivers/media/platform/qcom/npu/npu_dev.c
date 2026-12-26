@@ -497,9 +497,12 @@ int npu_enable_core_power(struct npu_device *npu_dev)
 
 	mutex_lock(&npu_dev->dev_lock);
 	if (!pwr->pwr_vote_num) {
-		/* Vote CX nominal corner before powering up NPU GDSC/clocks */
-		if (npu_dev->pd_list && npu_dev->pd_list->num_pds >= 2)
+		/* Resume CX (pd[1]) and vote nominal corner before NPU_CORE_GDSC (pd[0]) */
+		if (npu_dev->pd_list && npu_dev->pd_list->num_pds >= 2) {
 			dev_pm_domain_set_performance_state(npu_dev->pd_list->pd_devs[1], 256);
+			pm_runtime_resume_and_get(npu_dev->pd_list->pd_devs[1]);
+			pm_runtime_resume_and_get(npu_dev->pd_list->pd_devs[0]);
+		}
 
 		/* Power up parent genpds (npucc NPU_CORE_GDSC + rpmhpd CX) first */
 		ret = pm_runtime_resume_and_get(dev);
@@ -550,8 +553,11 @@ void npu_disable_core_power(struct npu_device *npu_dev)
 		npu_disable_regulators(npu_dev);
 		npu_disable_icc_bw(npu_dev);
 		ret = pm_runtime_put_sync(dev);
-		if (npu_dev->pd_list && npu_dev->pd_list->num_pds >= 2)
+		if (npu_dev->pd_list && npu_dev->pd_list->num_pds >= 2) {
+			pm_runtime_put_sync(npu_dev->pd_list->pd_devs[0]);
+			pm_runtime_put_sync(npu_dev->pd_list->pd_devs[1]);
 			dev_pm_domain_set_performance_state(npu_dev->pd_list->pd_devs[1], 0);
+		}
 		if (ret)
 			dev_warn(dev, "pm_runtime_put_sync failed: %d\n", ret);
 		pwr->active_pwrlevel = pwr->default_pwrlevel;
@@ -2056,8 +2062,13 @@ static int npu_probe(struct platform_device *pdev)
 		goto error_get_dev_num;
 
 	rc = npu_hw_info_init(npu_dev);
-	if (rc)
+	if (rc) {
+		if (rc == -EBUSY) {
+			dev_info(&pdev->dev, "core clock busy at early boot, deferring probe\n");
+			rc = -EPROBE_DEFER;
+		}
 		goto error_get_dev_num;
+	}
 
 	rc = npu_irq_init(npu_dev);
 	if (rc)
