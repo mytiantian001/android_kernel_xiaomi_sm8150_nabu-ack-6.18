@@ -20,15 +20,11 @@
 	interrupts = <0x2 0x13 0x4 IRQ_TYPE_EDGE_BOTH>,
 		     <0x2 0x12 0x2 IRQ_TYPE_EDGE_BOTH>,
 		     <0x2 0x16 0x1 IRQ_TYPE_EDGE_RISING>,
-		     <0x2 0x13 0x7 IRQ_TYPE_EDGE_RISING>,
-		     <0x2 0x15 0x05 IRQ_TYPE_EDGE_BOTH>,
-		     <0x2 0x15 0x02 IRQ_TYPE_EDGE_BOTH>;
+		     <0x2 0x13 0x7 IRQ_TYPE_EDGE_RISING>;
 	interrupt-names = "usb-plugin",
 			  "bat-ov",
 			  "wdog-bark",
-			  "usbin-icl-change",
-			  "typec-attach",
-			  "typec-cc";
+			  "usbin-icl-change";
 
 	io-channels = <&pm8150b_adc ADC5_USB_IN_I>,
 		      <&pm8150b_adc ADC5_USB_IN_V_16>;
@@ -45,14 +41,7 @@
 	monitored-battery = <&battery>;
 
 	#extcon-cells = <0>;
-	/* the dwc3 role switch this driver drives (see smb2_typec_poll) */
-	usb-role-switch = <&usb_1_dwc3>;
-	/*
-	 * The 5V boost for host mode.  The charger driver enables this when it
-	 * turns the port around, so the PM8150B VBUS regulator has exactly one
-	 * owner.
-	 */
-	usb-vbus-supply = <&pm8150b_vbus>;
+	/* Type-C, VBUS boost, and role-switch owned by &pm8150b_typec. */
 
 	status = "okay";
 };
@@ -168,7 +157,21 @@
  * on this port anyway - charging is APSD/HVDCP through the SMB5.
  */
 &pm8150b_typec {
-	status = "disabled";
+	status = "okay";
+
+	connector {
+		try-power-role = "sink";
+		sink-pdos = <PDO_FIXED(5000, 3000,
+				       PDO_FIXED_DUAL_ROLE |
+				       PDO_FIXED_USB_COMM |
+				       PDO_FIXED_DATA_SWAP)
+			     PDO_FIXED(9000, 3000,
+				       PDO_FIXED_DUAL_ROLE |
+				       PDO_FIXED_USB_COMM |
+				       PDO_FIXED_DATA_SWAP)
+			     PDO_PPS_APDO(3300, 11000, 3000)>;
+		op-sink-microwatt = <33000000>;
+	};
 };
 
 &usb_1_dwc3 {
@@ -188,7 +191,7 @@
 	 * IRQ lives on the always-on SPMI bus, so it is the only source that can
 	 * still tell the controller a cable appeared while it is suspended.
 	 */
-	extcon = <&pm8150b_charger>;
+
 };
 
 /*

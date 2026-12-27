@@ -569,9 +569,14 @@ struct smb2_chip {
 	/* charge pump (fast charge) */
 	struct power_supply *cp_psy;
 	struct power_supply *batt_psy;
+	struct power_supply *tcpm_psy;
 	struct delayed_work cp_work;
+	bool owns_typec;
 	bool cp_active;
 	bool cp_requested;
+	bool cp_pd;
+	bool cp_pps;
+	unsigned int cp_pps_vbus_uv;
 	bool cp_auto;		/* start on a QC adapter without being asked */
 	bool cp_failed;		/* this plug session already failed once */
 	bool cp_gate_logged;	/* told the user the pump is waiting */
@@ -615,6 +620,7 @@ struct smb2_chip {
 	/* last values written to the hardware, to avoid pointless rewrites */
 	unsigned int last_fcc_ua;
 	unsigned int last_fv_uv;
+	int last_quick_charge_type;
 	bool is_smb5;
 };
 
@@ -646,6 +652,7 @@ static enum power_supply_property smb2_properties[] = {
 static void smb2_cp_stop(struct smb2_chip *chip, const char *why);
 static int smb2_cp_start(struct smb2_chip *chip);
 static void smb2_cp_work(struct work_struct *work);
+static void smb2_notify_quick_charge_type(struct smb2_chip *chip, bool force);
 
 static int smb2_get_prop_usb_online(struct smb2_chip *chip, int *val)
 {
@@ -1451,6 +1458,9 @@ static int smb2_set_current_limit(struct smb2_chip *chip, unsigned int val)
 	return rc;
 }
 
+static bool smb2_tcpm_get_pd(struct smb2_chip *chip, bool *is_pps,
+			     unsigned int *vmax_uv, unsigned int *imax_ua);
+
 static void smb2_status_change_work(struct work_struct *work)
 {
 	unsigned int charger_type, current_ua;
@@ -1474,6 +1484,19 @@ static void smb2_status_change_work(struct work_struct *work)
 		chip->cp_failed = false;	/* fresh plug may work */
 		chip->cp_gate_logged = false;
 		chip->cp_retries = 0;
+		chip->cp_pd = false;
+		chip->cp_pps = false;
+		chip->cp_pps_vbus_uv = 0;
+		if (chip->is_smb5)
+			regmap_update_bits(chip->regmap,
+					   chip->base + USBIN_OPTIONS_1_CFG,
+					   AUTO_SRC_DETECT_BIT |
+					   HVDCP_AUTH_ALG_EN_CFG_BIT |
+					   HVDCP_EN_BIT |
+					   HVDCP_AUTONOMOUS_MODE_EN_CFG_BIT,
+					   AUTO_SRC_DETECT_BIT |
+					   HVDCP_AUTH_ALG_EN_CFG_BIT |
+					   HVDCP_EN_BIT);
 		/* The adapter may already be attached at boot before the power
 		 * path settles; keep retrying instead of relying on a plug
 		 * interrupt that never comes for a boot-time cable. */
@@ -1559,6 +1582,13 @@ static void smb2_status_change_work(struct work_struct *work)
 		break;
 	}
 
+	if (chip->is_smb5) {
+		unsigned int pd_vmax = 0, pd_imax = 0;
+
+		if (smb2_tcpm_get_pd(chip, NULL, &pd_vmax, &pd_imax) &&
+		    pd_imax >= 1500000)
+			current_ua = clamp(pd_imax, 1500000U, 3000000U);
+	}
 	WRITE_ONCE(chip->icl_ua, current_ua);
 	smb2_set_current_limit(chip, current_ua);
 	dev_info(chip->dev, "APSD: charger type %s, input limit %uuA\n",
@@ -1666,6 +1696,7 @@ static void smb2_jeita_work(struct work_struct *work)
 		chip->fake_chg_retries = 0;
 		if (notify)
 			power_supply_changed(chip->chg_psy);
+		smb2_notify_quick_charge_type(chip, false);
 		return;
 	}
 
@@ -1799,6 +1830,7 @@ static void smb2_jeita_work(struct work_struct *work)
 	smb2_set_float_voltage(chip, fv_uv);
 
 resched:
+	smb2_notify_quick_charge_type(chip, READ_ONCE(chip->last_quick_charge_type) > 0);
 	schedule_delayed_work(&chip->jeita_work,
 			      msecs_to_jiffies(SMB2_JEITA_POLL_MS));
 }
@@ -1969,6 +2001,7 @@ static irqreturn_t smb2_handle_usb_plugin(int irq, void *data)
 			WRITE_ONCE(chip->charge_full, false);
 			WRITE_ONCE(chip->jeita_health, POWER_SUPPLY_HEALTH_GOOD);
 			chip->fake_chg_retries = 0;
+			smb2_notify_quick_charge_type(chip, false);
 		}
 		smb2_sync_usb_extcon(chip, online);
 	}
@@ -1981,7 +2014,8 @@ static irqreturn_t smb2_handle_usb_plugin(int irq, void *data)
 	 * the port: re-evaluate the role now instead of waiting for the idle
 	 * re-arm (which is 30s once things are stable).
 	 */
-	schedule_delayed_work(&chip->typec_work, 0);
+	if (chip->owns_typec)
+		schedule_delayed_work(&chip->typec_work, 0);
 
 	return IRQ_HANDLED;
 }
@@ -2493,7 +2527,67 @@ static int smb2_cp_psy_get(struct smb2_chip *chip)
 		chip->cp_psy = power_supply_get_by_name("ln8000-charger");
 	if (!chip->batt_psy)
 		chip->batt_psy = power_supply_get_by_name("qcom-battery");
+	if (!chip->tcpm_psy)
+		chip->tcpm_psy = power_supply_get_by_name(
+			"tcpm-source-psy-c440000.spmi:pmic@2:typec@1500");
 	return chip->cp_psy ? 0 : -ENODEV;
+}
+
+static bool smb2_tcpm_get_pd(struct smb2_chip *chip, bool *is_pps,
+			     unsigned int *vmax_uv, unsigned int *imax_ua)
+{
+	union power_supply_propval v = { };
+	bool pd = false;
+
+	if (!chip->tcpm_psy)
+		chip->tcpm_psy = power_supply_get_by_name(
+			"tcpm-source-psy-c440000.spmi:pmic@2:typec@1500");
+	if (!chip->tcpm_psy)
+		return false;
+
+	if (power_supply_get_property(chip->tcpm_psy, POWER_SUPPLY_PROP_ONLINE, &v) ||
+	    v.intval <= 0)
+		return false;
+
+	if (power_supply_get_property(chip->tcpm_psy, POWER_SUPPLY_PROP_USB_TYPE, &v))
+		return false;
+
+	switch (v.intval) {
+	case POWER_SUPPLY_USB_TYPE_PD_PPS:
+		pd = true;
+		if (is_pps)
+			*is_pps = true;
+		break;
+	case POWER_SUPPLY_USB_TYPE_PD:
+		pd = true;
+		if (is_pps)
+			*is_pps = false;
+		break;
+	default:
+		return false;
+	}
+
+	if (vmax_uv &&
+	    !power_supply_get_property(chip->tcpm_psy, POWER_SUPPLY_PROP_VOLTAGE_MAX, &v) &&
+	    v.intval > 0)
+		*vmax_uv = v.intval;
+
+	if (imax_ua &&
+	    !power_supply_get_property(chip->tcpm_psy, POWER_SUPPLY_PROP_CURRENT_MAX, &v) &&
+	    v.intval > 0)
+		*imax_ua = v.intval;
+
+	return pd;
+}
+
+static int smb2_tcpm_set(struct smb2_chip *chip, enum power_supply_property p,
+			 int val)
+{
+	union power_supply_propval v = { .intval = val };
+
+	if (!chip->tcpm_psy)
+		return -ENODEV;
+	return power_supply_set_property(chip->tcpm_psy, p, &v);
 }
 
 static int smb2_cp_set(struct smb2_chip *chip, enum power_supply_property p,
@@ -2545,6 +2639,46 @@ static void smb2_cp_restore_5v(struct smb2_chip *chip)
 			      msecs_to_jiffies(300));
 }
 
+static int smb2_calc_quick_charge_type(struct smb2_chip *chip)
+{
+	int online = 0, vbus_uv = 0;
+	bool pd_pps = false;
+	unsigned int pd_vmax = 0, pd_imax = 0;
+
+	if (smb2_get_prop_usb_online(chip, &online) || !online)
+		return 0;
+	if (READ_ONCE(chip->cp_active))
+		return 2;
+	if (smb2_tcpm_get_pd(chip, &pd_pps, &pd_vmax, &pd_imax)) {
+		if (pd_pps)
+			return 2;
+		if (pd_vmax >= 7500000)
+			return 1;
+	}
+	if (!smb2_get_iio_chan(chip, chip->usb_in_v_chan, &vbus_uv) &&
+	    vbus_uv >= 7500000)
+		return 1;
+	return 0;
+}
+
+static void smb2_notify_quick_charge_type(struct smb2_chip *chip, bool force)
+{
+	int qct = smb2_calc_quick_charge_type(chip);
+	char qct_env[48];
+	char *envp[] = { "POWER_SUPPLY_NAME=usb", qct_env, NULL };
+
+	if (!chip->chg_psy)
+		return;
+	if (!force && qct == READ_ONCE(chip->last_quick_charge_type))
+		return;
+	if (qct != READ_ONCE(chip->last_quick_charge_type)) {
+		WRITE_ONCE(chip->last_quick_charge_type, qct);
+		dev_info(chip->dev, "quick_charge_type -> %d\n", qct);
+	}
+	snprintf(qct_env, sizeof(qct_env), "POWER_SUPPLY_QUICK_CHARGE_TYPE=%d", qct);
+	kobject_uevent_env(&chip->chg_psy->dev.kobj, KOBJ_CHANGE, envp);
+}
+
 static void smb2_cp_stop(struct smb2_chip *chip, const char *why)
 {
 	if (!READ_ONCE(chip->cp_active) && !READ_ONCE(chip->cp_requested))
@@ -2565,11 +2699,29 @@ static void smb2_cp_stop(struct smb2_chip *chip, const char *why)
 	 */
 	chip->cp_failed = true;
 	power_supply_changed(chip->chg_psy);
+	smb2_notify_quick_charge_type(chip, false);
+
+	if (chip->cp_pps) {
+		smb2_tcpm_set(chip, POWER_SUPPLY_PROP_ONLINE, 1);
+		chip->cp_pps = false;
+		chip->cp_pps_vbus_uv = 0;
+	}
 
 	/* hand the battery back to the buck */
 	regmap_update_bits(chip->regmap, chip->base + CHARGING_ENABLE_CMD,
 			   CHARGING_ENABLE_CMD_BIT, CHARGING_ENABLE_CMD_BIT);
-	smb2_cp_restore_5v(chip);
+	if (chip->cp_pd) {
+		unsigned int pd_vmax = 0, pd_imax = 0;
+
+		chip->cp_pd = false;
+		if (smb2_tcpm_get_pd(chip, NULL, &pd_vmax, &pd_imax) &&
+		    pd_imax >= 1500000)
+			smb2_set_current_limit(chip, clamp(pd_imax, 1500000U, 3000000U));
+		else
+			smb2_set_current_limit(chip, chip->is_smb5 ? 3000000 : DCP_CURRENT_UA);
+	} else {
+		smb2_cp_restore_5v(chip);
+	}
 }
 
 static int smb2_cp_start(struct smb2_chip *chip)
@@ -2600,96 +2752,140 @@ static int smb2_cp_start(struct smb2_chip *chip)
 		return -ERANGE;
 	}
 
-	/*
-	 * Plain DCP charging keeps HVDCP disabled and this board's APSD does not
-	 * reliably report QC3 on a runtime re-classification, so judge by
-	 * behaviour instead: ask for 9V and see whether VBUS actually goes up.
-	 * A non-QC adapter simply stays at 5V and we fall back.
-	 */
-	regmap_update_bits(chip->regmap, chip->base + USBIN_OPTIONS_1_CFG,
-			   HVDCP_EN_BIT | HVDCP_AUTH_ALG_EN_CFG_BIT |
-			   HVDCP_AUTONOMOUS_MODE_EN_CFG_BIT,
-			   HVDCP_EN_BIT | HVDCP_AUTH_ALG_EN_CFG_BIT |
-			   HVDCP_AUTONOMOUS_MODE_EN_CFG_BIT);
-	regmap_write(chip->regmap, chip->base + USBIN_ADAPTER_ALLOW_CFG,
-		     USBIN_ADAPTER_ALLOW_5V_TO_9V);
-
-	/*
-	 * Ask for high voltage.  Let the PMIC's autonomous HVDCP mode raise it
-	 * (that is what a QC2/QC3 adapter answers to), then trim down to about
-	 * 2 x VBAT + margin with decrement pulses so the pump does not burn the
-	 * excess in heat.
-	 */
 	{
-		unsigned int vbat = 0, target = 0;
-		int dec;
+		unsigned int vbat = 0, target = 0, pd_vmax = 0, pd_imax = 0;
+		unsigned int iin;
+		int btemp = 250;
+		bool pd_pps_cur = false;
+		bool pd_active = smb2_tcpm_get_pd(chip, &pd_pps_cur, &pd_vmax, &pd_imax);
 
 		smb2_batt_get(chip, POWER_SUPPLY_PROP_VOLTAGE_NOW, (int *)&vbat);
-		target = vbat * 2 + 700000;
-		if (target < SMB2_CP_VBUS_MIN_UV)
-			target = SMB2_CP_VBUS_MIN_UV;
-		if (target > SMB2_CP_VBUS_TARGET_MAX)
-			target = SMB2_CP_VBUS_TARGET_MAX;
+		smb2_batt_get(chip, POWER_SUPPLY_PROP_TEMP, &btemp);
+		iin = smb2_cp_target_iin(btemp);
 
-		/*
-		 * QC3 ramps in 200mV steps and a FORCE_9V in between upsets its
-		 * state machine, so pulse first; only ask for a hard 9V when
-		 * pulsing does not move the adapter at all (QC2 adapters).
-		 */
-		for (i = 0; i < 30; i++) {
-			smb2_get_iio_chan(chip, chip->usb_in_v_chan,
-					  (int *)&vbus);
-			if (vbus >= target)
-				break;
-			regmap_write(chip->regmap, chip->base + CMD_HVDCP_2,
-				     HVDCP_SINGLE_INCREMENT_BIT);
-			msleep(100);
-		}
+		if (pd_active) {
+			if (pd_imax >= SMB2_CP_IIN_MIN_UA)
+				iin = min(iin, pd_imax);
 
-		if (vbus < SMB2_CP_VBUS_MIN_UV) {
-			regmap_write(chip->regmap, chip->base + CMD_HVDCP_2, 0);
-			regmap_write(chip->regmap, chip->base + CMD_HVDCP_2,
-				     HVDCP_FORCE_9V_BIT);
-			for (i = 0; i < 20; i++) {
-				msleep(100);
+			regmap_write(chip->regmap, chip->base + USBIN_ADAPTER_ALLOW_CFG,
+				     USBIN_ADAPTER_ALLOW_5V_TO_12V);
+
+			target = vbat * 2 + 500000;
+			if (target < SMB2_CP_VBUS_MIN_UV)
+				target = SMB2_CP_VBUS_MIN_UV;
+			if (target > SMB2_CP_VBUS_TARGET_MAX)
+				target = SMB2_CP_VBUS_TARGET_MAX;
+			target = (target / 20000) * 20000;
+
+			if (!smb2_tcpm_set(chip, POWER_SUPPLY_PROP_ONLINE, 2)) {
+				chip->cp_pps = true;
+				chip->cp_pps_vbus_uv = target;
+				smb2_tcpm_set(chip, POWER_SUPPLY_PROP_CURRENT_NOW, iin);
+				smb2_tcpm_set(chip, POWER_SUPPLY_PROP_VOLTAGE_NOW, target);
+				for (i = 0; i < 15; i++) {
+					msleep(100);
+					smb2_get_iio_chan(chip, chip->usb_in_v_chan,
+							  (int *)&vbus);
+					if (vbus >= SMB2_CP_VBUS_MIN_UV)
+						break;
+				}
+				dev_info(chip->dev,
+					 "cp: PD PPS VBUS %u uV (target %u, IIN %u uA)\n",
+					 vbus, target, iin);
+			} else {
+				chip->cp_pps = false;
+				for (i = 0; i < 10; i++) {
+					smb2_get_iio_chan(chip, chip->usb_in_v_chan,
+							  (int *)&vbus);
+					if (vbus >= SMB2_CP_VBUS_MIN_UV)
+						break;
+					msleep(100);
+				}
+				dev_info(chip->dev,
+					 "cp: PD fixed VBUS %u uV (vmax %u, imax %u)\n",
+					 vbus, pd_vmax, pd_imax);
+			}
+
+			if (vbus < SMB2_CP_VBUS_MIN_UV) {
+				if (chip->cp_pps) {
+					smb2_tcpm_set(chip, POWER_SUPPLY_PROP_ONLINE, 1);
+					chip->cp_pps = false;
+					chip->cp_pps_vbus_uv = 0;
+				}
+				dev_info(chip->dev,
+					 "cp: PD adapter stayed at 5V (vbus=%u)\n",
+					 vbus);
+				return -EOPNOTSUPP;
+			}
+			chip->cp_pd = true;
+		} else {
+			int dec;
+
+			chip->cp_pd = false;
+			chip->cp_pps = false;
+			chip->cp_pps_vbus_uv = 0;
+
+			regmap_update_bits(chip->regmap, chip->base + USBIN_OPTIONS_1_CFG,
+					   HVDCP_EN_BIT | HVDCP_AUTH_ALG_EN_CFG_BIT |
+					   HVDCP_AUTONOMOUS_MODE_EN_CFG_BIT,
+					   HVDCP_EN_BIT | HVDCP_AUTH_ALG_EN_CFG_BIT |
+					   HVDCP_AUTONOMOUS_MODE_EN_CFG_BIT);
+			regmap_write(chip->regmap, chip->base + USBIN_ADAPTER_ALLOW_CFG,
+				     USBIN_ADAPTER_ALLOW_5V_TO_9V);
+
+			target = vbat * 2 + 700000;
+			if (target < SMB2_CP_VBUS_MIN_UV)
+				target = SMB2_CP_VBUS_MIN_UV;
+			if (target > SMB2_CP_VBUS_TARGET_MAX)
+				target = SMB2_CP_VBUS_TARGET_MAX;
+
+			for (i = 0; i < 30; i++) {
 				smb2_get_iio_chan(chip, chip->usb_in_v_chan,
 						  (int *)&vbus);
 				if (vbus >= target)
 					break;
+				regmap_write(chip->regmap, chip->base + CMD_HVDCP_2,
+					     HVDCP_SINGLE_INCREMENT_BIT);
+				msleep(100);
+			}
+
+			if (vbus < SMB2_CP_VBUS_MIN_UV) {
+				regmap_write(chip->regmap, chip->base + CMD_HVDCP_2, 0);
+				regmap_write(chip->regmap, chip->base + CMD_HVDCP_2,
+					     HVDCP_FORCE_9V_BIT);
+				for (i = 0; i < 20; i++) {
+					msleep(100);
+					smb2_get_iio_chan(chip, chip->usb_in_v_chan,
+							  (int *)&vbus);
+					if (vbus >= target)
+						break;
+				}
+			}
+
+			for (dec = 0; dec < 25 && vbus > target + 400000; dec++) {
+				regmap_write(chip->regmap, chip->base + CMD_HVDCP_2,
+					     HVDCP_SINGLE_DECREMENT_BIT);
+				msleep(100);
+				smb2_get_iio_chan(chip, chip->usb_in_v_chan,
+						  (int *)&vbus);
+			}
+
+			dev_info(chip->dev, "cp: HVDCP VBUS %u uV (target %u, %d trims)\n",
+				 vbus, target, dec);
+
+			if (vbus < SMB2_CP_VBUS_MIN_UV) {
+				unsigned int res = 0;
+
+				regmap_read(chip->regmap, chip->base + APSD_RESULT_STATUS, &res);
+				dev_info(chip->dev,
+					 "cp: adapter did not take 9V (vbus=%u apsd=%#x)\n",
+					 vbus, res);
+				smb2_cp_restore_5v(chip);
+				return -EOPNOTSUPP;
 			}
 		}
 
-		/* trim down if the adapter went higher than we need */
-		for (dec = 0; dec < 25 && vbus > target + 400000; dec++) {
-			regmap_write(chip->regmap, chip->base + CMD_HVDCP_2,
-				     HVDCP_SINGLE_DECREMENT_BIT);
-			msleep(100);
-			smb2_get_iio_chan(chip, chip->usb_in_v_chan,
-					  (int *)&vbus);
-		}
-
-		dev_info(chip->dev, "cp: VBUS %u uV (target %u, %d trims)\n",
-			 vbus, target, dec);
-	}
-
-	if (vbus < SMB2_CP_VBUS_MIN_UV) {
-		unsigned int res = 0;
-
-		regmap_read(chip->regmap, chip->base + APSD_RESULT_STATUS, &res);
-		dev_info(chip->dev,
-			 "cp: adapter did not take 9V (vbus=%u apsd=%#x)\n",
-			 vbus, res);
-		smb2_cp_restore_5v(chip);
-		return -EOPNOTSUPP;
-	}
-
-	/* 2. configure the pump before switching it on */
-	{
-		int temp = 250;
-		unsigned int iin;
-
-		smb2_batt_get(chip, POWER_SUPPLY_PROP_TEMP, &temp);
-		iin = smb2_cp_target_iin(temp);
+		/* 2. configure the pump before switching it on */
 		smb2_cp_set(chip, POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
 			    SMB2_CP_VFLOAT_UV);
 		smb2_cp_set(chip, POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT, iin);
@@ -2720,6 +2916,7 @@ static int smb2_cp_start(struct smb2_chip *chip)
 	WRITE_ONCE(chip->cp_active, true);
 	chip->cp_taper = 0;
 	power_supply_changed(chip->chg_psy);
+	smb2_notify_quick_charge_type(chip, false);
 	dev_info(chip->dev, "cp: running, VBUS %u uV, IIN %u uA, VFLOAT %u uV\n",
 		 vbus, chip->cp_cur_iin_ua, SMB2_CP_VFLOAT_UV);
 
@@ -2763,9 +2960,24 @@ static void smb2_cp_work(struct work_struct *work)
 		 * finished, leave cp_failed alone so a later classification
 		 * can schedule this work again.
 		 */
-		if (smb2_apsd_get_charger_type(chip, &type) ||
-		    type != POWER_SUPPLY_USB_TYPE_DCP)
-			return;
+		{
+			unsigned int pd_vmax = 0, pd_imax = 0;
+			bool pd_active = smb2_tcpm_get_pd(chip, NULL, &pd_vmax, &pd_imax);
+
+			if (pd_active) {
+				if (pd_imax >= 1500000) {
+					unsigned int icl = clamp(pd_imax, 1500000U, 3000000U);
+
+					if (READ_ONCE(chip->icl_ua) != icl) {
+						WRITE_ONCE(chip->icl_ua, icl);
+						smb2_set_current_limit(chip, icl);
+					}
+				}
+			} else if (smb2_apsd_get_charger_type(chip, &type) ||
+				   type != POWER_SUPPLY_USB_TYPE_DCP) {
+				return;
+			}
+		}
 
 		/*
 		 * The pump only pays off below 90% and inside the temperature
@@ -2838,13 +3050,39 @@ static void smb2_cp_work(struct work_struct *work)
 			goto retry_later;
 		}
 		want_iin = smb2_cp_target_iin(temp);
+		if (chip->cp_pd) {
+			unsigned int pd_imax = 0;
+
+			if (smb2_tcpm_get_pd(chip, NULL, NULL, &pd_imax) &&
+			    pd_imax >= SMB2_CP_IIN_MIN_UA)
+				want_iin = min(want_iin, pd_imax);
+		}
 		if (want_iin != chip->cp_cur_iin_ua) {
 			smb2_cp_set(chip, POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
 				    want_iin);
+			if (chip->cp_pps)
+				smb2_tcpm_set(chip, POWER_SUPPLY_PROP_CURRENT_NOW,
+					      want_iin);
 			chip->cp_cur_iin_ua = want_iin;
 			power_supply_changed(chip->chg_psy);
 			dev_info(chip->dev, "cp: adjusted IIN to %u uA (temp %d.%d C)\n",
 				 want_iin, temp / 10, abs(temp % 10));
+		}
+		if (chip->cp_pps) {
+			unsigned int vbat = 0, want_vbus;
+
+			if (!smb2_batt_get(chip, POWER_SUPPLY_PROP_VOLTAGE_NOW, (int *)&vbat) &&
+			    vbat >= 3000000) {
+				want_vbus = clamp(vbat * 2 + 500000,
+						  (unsigned int)SMB2_CP_VBUS_MIN_UV,
+						  (unsigned int)SMB2_CP_VBUS_TARGET_MAX);
+				want_vbus = (want_vbus / 20000) * 20000;
+				if (abs((int)want_vbus - (int)chip->cp_pps_vbus_uv) >= 100000) {
+					if (!smb2_tcpm_set(chip, POWER_SUPPLY_PROP_VOLTAGE_NOW,
+							   want_vbus))
+						chip->cp_pps_vbus_uv = want_vbus;
+				}
+			}
 		}
 	}
 	if (!smb2_batt_get(chip, POWER_SUPPLY_PROP_CAPACITY, &cap) &&
@@ -3204,8 +3442,24 @@ static int smb2_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, chip);
 
 	if (chip->is_smb5) {
-		/* obtained on the first typec poll: dwc3 registers its role
-		 * switch after this driver probes */
+		chip->owns_typec = device_property_present(chip->dev, "usb-role-switch");
+		rc = devm_delayed_work_autocancel(chip->dev, &chip->cp_work,
+						  smb2_cp_work);
+		if (rc)
+			return dev_err_probe(chip->dev, rc, "Failed to init CP work\n");
+		chip->cp_auto = cp_auto;
+		if (device_create_file(chip->dev, &dev_attr_cp_enable))
+			dev_warn(chip->dev, "no cp_enable attribute\n");
+		if (device_create_file(chip->dev, &dev_attr_chg_regs))
+			dev_warn(chip->dev, "no chg_regs attribute\n");
+		if (device_create_file(chip->dev, &dev_attr_icl_ua))
+			dev_warn(chip->dev, "no icl_ua attribute\n");
+		if (device_create_file(chip->dev, &dev_attr_aicl))
+			dev_warn(chip->dev, "no aicl attribute\n");
+		if (!chip->owns_typec) {
+			dev_info(chip->dev, "typec delegated to pm8150b_typec (TCPM/PD)\n");
+			goto smb5_done;
+		}
 		chip->role_sw = NULL;
 
 		chip->otg_vbus = devm_regulator_get_optional(chip->dev,
@@ -3222,25 +3476,11 @@ static int smb2_probe(struct platform_device *pdev)
 		if (rc)
 			return dev_err_probe(chip->dev, rc,
 					     "Failed to init Type-C work\n");
-		rc = devm_delayed_work_autocancel(chip->dev, &chip->cp_work,
-						  smb2_cp_work);
-		if (rc)
-			return dev_err_probe(chip->dev, rc,
-					     "Failed to init CP work\n");
 		smb2_typec_init(chip);
-		chip->cp_auto = cp_auto;
 		if (device_create_file(chip->dev, &dev_attr_typec_regs))
 			dev_warn(chip->dev, "no typec_regs attribute\n");
 		if (device_create_file(chip->dev, &dev_attr_typec_role))
 			dev_warn(chip->dev, "no typec_role attribute\n");
-		if (device_create_file(chip->dev, &dev_attr_cp_enable))
-			dev_warn(chip->dev, "no cp_enable attribute\n");
-		if (device_create_file(chip->dev, &dev_attr_chg_regs))
-			dev_warn(chip->dev, "no chg_regs attribute\n");
-		if (device_create_file(chip->dev, &dev_attr_icl_ua))
-			dev_warn(chip->dev, "no icl_ua attribute\n");
-		if (device_create_file(chip->dev, &dev_attr_aicl))
-			dev_warn(chip->dev, "no aicl attribute\n");
 		/* Automatic role detection is a 2 s poll.  The old "no polling"
 		 * default existed only because the Type-C registers were read at
 		 * the wrong address; with that fixed the poll is what makes the
@@ -3280,6 +3520,7 @@ static int smb2_probe(struct platform_device *pdev)
 		}
 	}
 
+smb5_done:
 	/* Initialise charger state */
 	{
 		int online = 0;

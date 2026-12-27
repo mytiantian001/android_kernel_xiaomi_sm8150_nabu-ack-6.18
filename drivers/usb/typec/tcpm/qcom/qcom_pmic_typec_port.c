@@ -656,11 +656,19 @@ static int qcom_pmic_typec_port_start(struct pmic_typec *tcpm,
 	if (ret)
 		goto done;
 
-	/* start in TRY_SNK mode */
-	ret = regmap_write(pmic_typec_port->regmap,
-			   pmic_typec_port->base + TYPEC_MODE_CFG_REG, EN_TRY_SNK);
-	if (ret)
-		goto done;
+	unsigned int misc = 0;
+
+	regmap_read(pmic_typec_port->regmap,
+		    pmic_typec_port->base + TYPEC_MISC_STATUS_REG, &misc);
+
+	/* start in TRY_SNK mode if not already attached at boot */
+	if (!(misc & CC_ATTACHED)) {
+		ret = regmap_write(pmic_typec_port->regmap,
+				   pmic_typec_port->base + TYPEC_MODE_CFG_REG,
+				   EN_TRY_SNK);
+		if (ret)
+			goto done;
+	}
 
 	/* Configure VCONN for software control */
 	ret = regmap_update_bits(pmic_typec_port->regmap,
@@ -681,6 +689,12 @@ static int qcom_pmic_typec_port_start(struct pmic_typec *tcpm,
 
 	for (i = 0; i < pmic_typec_port->nr_irqs; i++)
 		enable_irq(pmic_typec_port->irq_data[i].irq);
+
+	/* Sync boot-time already-attached cable state into TCPM */
+	if (misc & TYPEC_VBUS_DETECT)
+		tcpm_vbus_change(tcpm_port);
+	if (misc & (CC_ATTACHED | TYPEC_DEBOUNCE_DONE))
+		tcpm_cc_change(tcpm_port);
 
 done:
 	return ret;
