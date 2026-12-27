@@ -297,20 +297,24 @@ static void dpu_encoder_phys_vid_setup_timing_engine(
 	drm_mode_to_intf_timing_params(phys_enc, &mode, &timing_params);
 
 	/*
-	 * Full modeset: &mode already carries the exact target vtotal
-	 * (2758 for 120 Hz, 5516 for 60 Hz). Sync dfps_cur_fps to it and
-	 * avoid double-stretching VFP (which halved 60 Hz wakeups to 40 Hz
-	 * or forced 120 Hz wakeups back to 60 Hz).
+	 * Apply DFPS VFP delta relative to mode.vtotal:
+	 *  - Full modeset (dpu_encoder_phys_vid_enable): dfps_cur_fps was just
+	 *    synced to mode's refresh rate, so target_vtotal == mode.vtotal
+	 *    and delta == 0 (no double-stretch on 60 Hz wakeups).
+	 *  - Seamless DFPS (dpu_encoder_phys_vid_dfps_update): cached_mode
+	 *    still carries the pre-switch timing, so delta adjusts
+	 *    v_front_porch by +2758 (120 -> 60 Hz) or -2758 (60 -> 120 Hz)
+	 *    so INTF stays locked to the DSI controller timing.
 	 */
-	{
-		u32 vrefresh = drm_mode_vrefresh(&mode);
-		if (vrefresh == 60 || vrefresh == 120) {
-			if (!phys_enc->dfps_base_fps) {
-				phys_enc->dfps_base_fps = 120;
-				phys_enc->dfps_base_vtotal = 2758;
-			}
-			phys_enc->dfps_cur_fps = vrefresh;
-		}
+	if (phys_enc->dfps_base_fps && phys_enc->dfps_cur_fps) {
+		u32 target_vtotal = DIV_ROUND_CLOSEST_ULL(
+			(u64)phys_enc->dfps_base_vtotal *
+			phys_enc->dfps_base_fps, phys_enc->dfps_cur_fps);
+		s32 delta = (s32)target_vtotal - (s32)mode.vtotal;
+
+		if (delta && (s32)timing_params.v_front_porch + delta >= 0)
+			timing_params.v_front_porch =
+				(u32)((s32)timing_params.v_front_porch + delta);
 	}
 
 	fmt = mdp_get_format(&phys_enc->dpu_kms->base, fmt_fourcc, 0);
@@ -478,10 +482,10 @@ static void dpu_encoder_phys_vid_dfps_update(
 		return;
 
 	if (!phys_enc->dfps_base_fps) {
-		phys_enc->dfps_base_fps =
+		phys_enc->dfps_base_fps = 120;
+		phys_enc->dfps_base_vtotal = 2758;
+		phys_enc->dfps_cur_fps =
 			drm_mode_vrefresh(&phys_enc->cached_mode);
-		phys_enc->dfps_base_vtotal = phys_enc->cached_mode.vtotal;
-		phys_enc->dfps_cur_fps = phys_enc->dfps_base_fps;
 	}
 
 	if (!fps || fps == phys_enc->dfps_cur_fps)
@@ -529,6 +533,24 @@ static void dpu_encoder_phys_vid_enable(struct dpu_encoder_phys *phys_enc)
 	dpu_encoder_helper_split_config(phys_enc, phys_enc->hw_intf->idx);
 
 	dpu_encoder_helper_phys_setup_cdm(phys_enc, fmt, CDM_CDWN_OUTPUT_HDMI);
+
+	/*
+	 * Full modeset: sync dfps_cur_fps to the mode DRM is actually
+	 * programming so waking into 120 Hz after sleeping at 60 Hz (or vice
+	 * versa) keeps INTF timing and dfps state aligned without affecting
+	 * seamless DFPS updates.
+	 */
+	{
+		u32 vrefresh = drm_mode_vrefresh(&phys_enc->cached_mode);
+
+		if (vrefresh == 60 || vrefresh == 120) {
+			if (!phys_enc->dfps_base_fps) {
+				phys_enc->dfps_base_fps = 120;
+				phys_enc->dfps_base_vtotal = 2758;
+			}
+			phys_enc->dfps_cur_fps = vrefresh;
+		}
+	}
 
 	dpu_encoder_phys_vid_setup_timing_engine(phys_enc);
 

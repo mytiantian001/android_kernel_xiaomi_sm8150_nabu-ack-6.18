@@ -1845,7 +1845,7 @@ static int npu_pwrctrl_init(struct npu_device *npu_dev)
 	int ret = 0;
 
 	/* Power levels */
-	node = of_find_node_by_name(pdev->dev.of_node, "qcom,npu-pwrlevels");
+	node = of_get_child_by_name(pdev->dev.of_node, "qcom,npu-pwrlevels");
 
 	if (!node) {
 		pr_err("unable to find 'qcom,npu-pwrlevels'\n");
