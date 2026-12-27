@@ -570,6 +570,7 @@ struct smb2_chip {
 	struct power_supply *cp_psy;
 	struct power_supply *batt_psy;
 	struct power_supply *tcpm_psy;
+	struct notifier_block tcpm_nb;
 	struct delayed_work cp_work;
 	bool owns_typec;
 	bool cp_active;
@@ -1471,9 +1472,20 @@ static void smb2_status_change_work(struct work_struct *work)
 	chip = container_of(work, struct smb2_chip, status_change_work.work);
 
 	smb2_get_prop_usb_online(chip, &usb_online);
+	if (usb_online && !chip->owns_typec && chip->tcpm_psy) {
+		union power_supply_propval tv = { };
+		if (!power_supply_get_property(chip->tcpm_psy, POWER_SUPPLY_PROP_ONLINE, &tv) &&
+		    tv.intval == 0) {
+			if (READ_ONCE(chip->cp_active))
+				smb2_cp_stop(chip, "tcpm detached");
+			usb_online = 0;
+		}
+	}
 	if (!usb_online) {
 		if (chip->cp_active)
 			smb2_cp_stop(chip, "unplugged");
+		smb2_notify_quick_charge_type(chip, false);
+		power_supply_changed(chip->chg_psy);
 		if (READ_ONCE(chip->charge_full) ||
 		    READ_ONCE(chip->jeita_health) != POWER_SUPPLY_HEALTH_GOOD) {
 			WRITE_ONCE(chip->charge_full, false);
@@ -2007,8 +2019,8 @@ static irqreturn_t smb2_handle_usb_plugin(int irq, void *data)
 	}
 	power_supply_changed(chip->chg_psy);
 
-	schedule_delayed_work(&chip->status_change_work,
-			      msecs_to_jiffies(1500));
+	mod_delayed_work(system_wq, &chip->status_change_work,
+			 online ? msecs_to_jiffies(300) : 0);
 	/*
 	 * A charger being unplugged is also the moment a device may appear on
 	 * the port: re-evaluate the role now instead of waiting for the idle
@@ -2520,6 +2532,26 @@ static unsigned int smb2_cp_target_iin(int temp)
 
 static int smb2_get_iio_chan(struct smb2_chip *chip, struct iio_channel *chan,
 			     int *val);
+
+static int smb2_tcpm_psy_notify(struct notifier_block *nb, unsigned long ev, void *data)
+{
+	struct smb2_chip *chip = container_of(nb, struct smb2_chip, tcpm_nb);
+	struct power_supply *psy = data;
+	if (ev != PSY_EVENT_PROP_CHANGED || !psy || !psy->desc || !psy->desc->name)
+		return NOTIFY_OK;
+	if (strncmp(psy->desc->name, "tcpm-source-psy-", 16))
+		return NOTIFY_OK;
+	if (!chip->tcpm_psy)
+		chip->tcpm_psy = psy;
+	mod_delayed_work(system_wq, &chip->status_change_work, 0);
+	return NOTIFY_OK;
+}
+
+static void smb2_tcpm_unreg_notifier(void *data)
+{
+	struct smb2_chip *chip = data;
+	power_supply_unreg_notifier(&chip->tcpm_nb);
+}
 
 static int smb2_cp_psy_get(struct smb2_chip *chip)
 {
@@ -3521,6 +3553,11 @@ static int smb2_probe(struct platform_device *pdev)
 	}
 
 smb5_done:
+	if (!chip->owns_typec) {
+		chip->tcpm_nb.notifier_call = smb2_tcpm_psy_notify;
+		if (!power_supply_reg_notifier(&chip->tcpm_nb))
+			devm_add_action_or_reset(chip->dev, smb2_tcpm_unreg_notifier, chip);
+	}
 	/* Initialise charger state */
 	{
 		int online = 0;
