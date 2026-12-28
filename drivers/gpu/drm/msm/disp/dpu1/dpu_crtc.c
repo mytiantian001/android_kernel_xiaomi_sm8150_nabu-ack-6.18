@@ -936,6 +936,10 @@ static void dpu_crtc_atomic_flush(struct drm_crtc *crtc,
 	if (unlikely(!cstate->num_mixers))
 		return;
 
+	/* Only a real, active commit can generate a frame-done event. */
+	if (crtc->state->active)
+		atomic_inc(&_dpu_crtc_get_kms(crtc)->bandwidth_ref);
+
 	/* update performance setting before crtc kickoff */
 	dpu_core_perf_crtc_update(crtc, 1);
 
@@ -1537,16 +1541,7 @@ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 		dpu_pstate->needs_dirtyfb = needs_dirtyfb;
 	}
 
-	atomic_inc(&_dpu_crtc_get_kms(crtc)->bandwidth_ref);
-
-	rc = dpu_core_perf_crtc_check(crtc, crtc_state);
-	if (rc) {
-		DPU_ERROR("crtc%d failed performance check %d\n",
-				crtc->base.id, rc);
-		return rc;
-	}
-
-	return 0;
+	return dpu_core_perf_crtc_check(crtc, crtc_state);
 }
 
 static enum drm_mode_status dpu_crtc_mode_valid(struct drm_crtc *crtc,

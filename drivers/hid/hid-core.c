@@ -2288,7 +2288,7 @@ country_show(struct device *dev, struct device_attribute *attr,
 
 static const BIN_ATTR_RO(report_descriptor, HID_MAX_DESCRIPTOR_SIZE);
 
-static const DEVICE_ATTR_RO(country);
+static DEVICE_ATTR_RO(country);
 
 int hid_connect(struct hid_device *hdev, unsigned int connect_mask)
 {
@@ -2387,11 +2387,6 @@ int hid_connect(struct hid_device *hdev, unsigned int connect_mask)
 		bus = "<UNKNOWN>";
 	}
 
-	ret = device_create_file(&hdev->dev, &dev_attr_country);
-	if (ret)
-		hid_warn(hdev,
-			 "can't create sysfs country code attribute err: %d\n", ret);
-
 	hid_info(hdev, "%s: %s HID v%x.%02x %s [%s] on %s\n",
 		 buf, bus, hdev->version >> 8, hdev->version & 0xff,
 		 type, hdev->name, hdev->phys);
@@ -2402,7 +2397,6 @@ EXPORT_SYMBOL_GPL(hid_connect);
 
 void hid_disconnect(struct hid_device *hdev)
 {
-	device_remove_file(&hdev->dev, &dev_attr_country);
 	if (hdev->claimed & HID_CLAIMED_INPUT)
 		hidinput_disconnect(hdev);
 	if (hdev->claimed & HID_CLAIMED_HIDDEV)
@@ -2914,6 +2908,8 @@ static DEVICE_ATTR_RO(modalias);
 
 static struct attribute *hid_dev_attrs[] = {
 	&dev_attr_modalias.attr,
+	/* Publish the layout hint before userspace discovers the input devices. */
+	&dev_attr_country.attr,
 	NULL,
 };
 static const struct bin_attribute *hid_dev_bin_attrs[] = {

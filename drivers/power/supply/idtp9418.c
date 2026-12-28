@@ -59,6 +59,7 @@ static enum power_supply_property idtp9418_props[] = {
 	POWER_SUPPLY_PROP_CAPACITY,
 	POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
 	POWER_SUPPLY_PROP_ONLINE,
+	POWER_SUPPLY_PROP_SCOPE,
 };
 
 static struct regmap_config i2c_idtp9418_regmap_config = {
@@ -568,6 +569,9 @@ static int idtp9418_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_ONLINE:
 		val->intval = di->is_charging;
 		return 0;
+	case POWER_SUPPLY_PROP_SCOPE:
+		val->intval = POWER_SUPPLY_SCOPE_DEVICE;
+		return 0;
 	default:
 		return -EINVAL;
 	}
@@ -677,7 +681,8 @@ static int idtp9418_probe(struct i2c_client *client)
 		goto cleanup;
 	}
 	psy_desc->name = IDT_DRIVER_NAME;
-	psy_desc->type = POWER_SUPPLY_TYPE_WIRELESS;
+	/* This supply reports the pen battery. Power flows out of the tablet. */
+	psy_desc->type = POWER_SUPPLY_TYPE_BATTERY;
 	psy_desc->properties = idtp9418_props;
 	psy_desc->num_properties = ARRAY_SIZE(idtp9418_props);
 	psy_desc->get_property = idtp9418_get_property;

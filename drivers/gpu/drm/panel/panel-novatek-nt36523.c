@@ -84,16 +84,7 @@ static inline struct panel_info *to_panel_info(struct drm_panel *panel)
  */
 static struct panel_info *nabu_sync_panel;
 
-int (*msm_dfps_sync_pen_hook)(u32 fps);
-
-/*
- * Set by dfps_store() for the duration of one notification: when the frame
- * shrinks (60 -> 120), the DSI controller has no VIDEO_DONE boundary left to
- * wait for, and the 70 ms timeout delays the page write past the point where
- * the panel is consistent - which shows up as a flash.  Skipping the wait is
- * fine only because the command is sent after the timing change has landed.
- */
-bool msm_dfps_sync_pen_skip_wait;
+extern int (*msm_dfps_sync_pen_hook)(u32 fps);
 
 /*
  * Forward a refresh-rate change to the TDDI touch half.
@@ -193,9 +184,8 @@ EXPORT_SYMBOL_GPL(nabu_panel_resync_pen);
  * the NT36523 firmware resets itself (0xFD storm -> Recover for fw reset ->
  * firmware download races the next blank -> dead touch until the next wake).
  */
-static int nabu_sync_pen_direct(u32 fps)
+static int nabu_sync_pen_direct(struct panel_info *pinfo, u32 fps)
 {
-	struct panel_info *pinfo = nabu_sync_panel;
 	struct mipi_dsi_device *dsi0, *dsi1;
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = NULL };
 	u8 rate;
@@ -878,7 +868,7 @@ static int nabu_csot_init_sequence(struct panel_info *pinfo)
 	 * rate the controller is actually running at (vendor does the same
 	 * from dsi_panel_post_enable on every enable).
 	 */
-	nabu_sync_pen_direct(msm_dsi_host_dfps_get_fps(dsi0->host));
+	nabu_sync_pen_direct(pinfo, msm_dsi_host_dfps_get_fps(dsi0->host));
 	schedule_delayed_work(&pinfo->dimming_work, msecs_to_jiffies(120));
 
 	return 0;
@@ -1519,6 +1509,10 @@ static void nt36523_remove(struct mipi_dsi_device *dsi)
 	struct panel_info *pinfo = mipi_dsi_get_drvdata(dsi);
 
 	cancel_delayed_work_sync(&pinfo->dimming_work);
+	if (nabu_sync_panel == pinfo) {
+		msm_dfps_sync_pen_hook = NULL;
+		nabu_sync_panel = NULL;
+	}
 	drm_panel_remove(&pinfo->panel);
 }
 
@@ -1651,15 +1645,6 @@ static int nt36523_probe(struct mipi_dsi_device *dsi)
 	if (!pinfo->desc)
 		return -ENODEV;
 
-	/*
-	 * TDDI panel: let the dfps path tell the touch controller about
-	 * refresh-rate changes (see nabu_sync_pen_fps above).
-	 */
-	if (pinfo->desc == &nabu_csot_desc) {
-		nabu_sync_panel = pinfo;
-		msm_dfps_sync_pen_hook = nabu_sync_pen_fps;
-	}
-
 	/* If the panel is dual dsi, register DSI1 */
 	if (pinfo->desc->is_dual_dsi) {
 		info = &pinfo->desc->dsi_info;
@@ -1704,6 +1689,17 @@ static int nt36523_probe(struct mipi_dsi_device *dsi)
 			return dev_err_probe(dev, ret, "Failed to get backlight\n");
 	}
 
+	/*
+	 * TDDI panel: let the dfps path tell the touch controller about
+	 * refresh-rate changes (see nabu_sync_pen_fps above). Install after
+	 * all deferrable lookups have passed, right before attach can
+	 * synchronously bind the DRM device.
+	 */
+	if (pinfo->desc == &nabu_csot_desc) {
+		nabu_sync_panel = pinfo;
+		msm_dfps_sync_pen_hook = nabu_sync_pen_fps;
+	}
+
 	drm_panel_add(&pinfo->panel);
 
 	for (i = 0; i < DSI_NUM_MIN + pinfo->desc->is_dual_dsi; i++) {
@@ -1712,8 +1708,14 @@ static int nt36523_probe(struct mipi_dsi_device *dsi)
 		pinfo->dsi[i]->mode_flags = pinfo->desc->mode_flags;
 
 		ret = devm_mipi_dsi_attach(dev, pinfo->dsi[i]);
-		if (ret < 0)
+		if (ret < 0) {
+			if (nabu_sync_panel == pinfo) {
+				msm_dfps_sync_pen_hook = NULL;
+				nabu_sync_panel = NULL;
+			}
+			drm_panel_remove(&pinfo->panel);
 			return dev_err_probe(dev, ret, "cannot attach to DSI%d host.\n", i);
+		}
 	}
 
 	return 0;

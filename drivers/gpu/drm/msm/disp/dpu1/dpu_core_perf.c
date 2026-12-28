@@ -12,6 +12,9 @@
 #include <linux/clk.h>
 #include <linux/bitmap.h>
 
+#include <drm/drm_atomic.h>
+#include <drm/drm_modeset_lock.h>
+
 #include "dpu_kms.h"
 #include "dpu_trace.h"
 #include "dpu_crtc.h"
@@ -183,10 +186,11 @@ static void dpu_core_perf_aggregate(struct drm_device *ddev,
 int dpu_core_perf_crtc_check(struct drm_crtc *crtc,
 		struct drm_crtc_state *state)
 {
-	u32 bw, threshold;
 	struct dpu_crtc_state *dpu_cstate;
+	struct drm_crtc *other;
 	struct dpu_kms *kms;
-	struct dpu_core_perf_params perf = { 0 };
+	u32 threshold;
+	u64 bw;
 
 	if (!crtc || !state) {
 		DPU_ERROR("invalid crtc\n");
@@ -204,22 +208,50 @@ int dpu_core_perf_crtc_check(struct drm_crtc *crtc,
 	/* obtain new values */
 	_dpu_core_perf_calc_crtc(&kms->perf, crtc, state, &dpu_cstate->new_perf);
 
-	dpu_core_perf_aggregate(crtc->dev, dpu_crtc_get_client_type(crtc), &perf);
+	/* The runtime aggregate still describes the previous commit. */
+	bw = dpu_cstate->new_perf.bw_ctl;
+	drm_for_each_crtc(other, crtc->dev) {
+		struct drm_crtc_state *new_state, *other_state;
+		int ret;
 
-	/* convert bandwidth to kb */
-	bw = DIV_ROUND_UP_ULL(perf.bw_ctl, 1000);
-	DRM_DEBUG_ATOMIC("calculated bandwidth=%uk\n", bw);
+		if (other == crtc)
+			continue;
 
+		new_state = drm_atomic_get_new_crtc_state(state->state, other);
+		if (!new_state) {
+			/* Stabilize an unchanged CRTC without adding it to the commit. */
+			ret = drm_modeset_lock(&other->mutex, state->state->acquire_ctx);
+			if (ret)
+				return ret;
+		}
+
+		other_state = new_state ?: other->state;
+		if (!other_state || !other_state->enable ||
+		    !drm_atomic_crtc_effectively_active(other_state) ||
+		    dpu_crtc_get_client_type(other) != RT_CLIENT)
+			continue;
+
+		/*
+		 * All plane checks have run, but another CRTC's check may
+		 * still be pending. Only unchanged CRTCs have a cached vote
+		 * we can use here.
+		 */
+		if (new_state)
+			bw += _dpu_core_perf_calc_bw(kms->perf.perf_cfg, new_state);
+		else
+			bw += to_dpu_crtc_state(other_state)->new_perf.bw_ctl;
+	}
+
+	bw = DIV_ROUND_UP_ULL(bw, 1000);
 	threshold = kms->perf.perf_cfg->max_bw_high;
-
-	DRM_DEBUG_ATOMIC("final threshold bw limit = %d\n", threshold);
-
 	if (!threshold) {
 		DPU_ERROR("no bandwidth limits specified\n");
 		return -E2BIG;
-	} else if (bw > threshold) {
-		DPU_ERROR("exceeds bandwidth: %ukb > %ukb\n", bw,
-				threshold);
+	}
+
+	if (bw > threshold) {
+		drm_dbg_atomic(crtc->dev, "exceeds bandwidth: %llu kB/s > %u kB/s\n",
+			       bw, threshold);
 		return -E2BIG;
 	}
 

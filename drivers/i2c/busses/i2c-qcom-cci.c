@@ -490,14 +490,8 @@ static int __maybe_unused cci_resume_runtime(struct device *dev)
 
 	ret = cci_enable_clocks(cci);
 	if (ret) {
-		/*
-		 * SM8150: the CCI clock controller may not restore its PLL state
-		 * after s2idle, making clk_bulk_prepare_enable() time out.  Never
-		 * let that abort system resume; leave CCI off and continue.
-		 */
-		dev_warn(dev, "cci clock enable failed (%d); leaving CCI off after resume\n",
-			 ret);
-		return 0;
+		dev_err(dev, "Failed to enable CCI clocks: %d\n", ret);
+		return ret;
 	}
 
 	/*
@@ -520,24 +514,8 @@ disable_clocks:
 	return ret;
 }
 
-static int __maybe_unused cci_suspend(struct device *dev)
-{
-	if (!pm_runtime_suspended(dev))
-		return cci_suspend_runtime(dev);
-
-	return 0;
-}
-
-static int __maybe_unused cci_resume(struct device *dev)
-{
-	cci_resume_runtime(dev);
-	pm_request_autosuspend(dev);
-
-	return 0;
-}
-
 static const struct dev_pm_ops qcom_cci_pm = {
-	SET_SYSTEM_SLEEP_PM_OPS(cci_suspend, cci_resume)
+	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
 	SET_RUNTIME_PM_OPS(cci_suspend_runtime, cci_resume_runtime, NULL)
 };
 
