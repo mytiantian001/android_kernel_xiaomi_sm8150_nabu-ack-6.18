@@ -682,6 +682,10 @@ static int q6asm_dai_trigger(struct snd_soc_component *component,
 	return ret;
 }
 
+static int capture_session_offset = 1;
+module_param(capture_session_offset, int, 0644);
+MODULE_PARM_DESC(capture_session_offset, "PCM capture uses the ASM session of front end + N (0 = same as playback)");
+
 static int q6asm_dai_open(struct snd_soc_component *component,
 			  struct snd_pcm_substream *substream)
 {
@@ -695,6 +699,15 @@ static int q6asm_dai_open(struct snd_soc_component *component,
 	int stream_id;
 
 	stream_id = cpu_dai->driver->id;
+	/*
+	 * A front end has a single ASM session, so playback and capture on the
+	 * same PCM (MultiMedia1 for Android) would collide. Capture uses the
+	 * session of the next front end, routed by the capture mixers with the
+	 * same offset in q6routing.
+	 */
+	if (substream->stream == SNDRV_PCM_STREAM_CAPTURE && capture_session_offset &&
+	    stream_id + capture_session_offset < MAX_SESSIONS)
+		stream_id += capture_session_offset;
 
 	pdata = snd_soc_component_get_drvdata(component);
 	if (!pdata) {

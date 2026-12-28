@@ -455,6 +455,19 @@ void q6routing_stream_close(int fedai_id, int stream_type)
 }
 EXPORT_SYMBOL_GPL(q6routing_stream_close);
 
+static int capture_session_offset = 1;
+module_param(capture_session_offset, int, 0444);
+MODULE_PARM_DESC(capture_session_offset, "capture mixers of front end N use the session of N + offset");
+
+static int mixer_session(struct snd_kcontrol *kcontrol, int session_id)
+{
+	/* capture mixers are the "MultiMediaN Mixer <TX port>" controls */
+	if (capture_session_offset && !strncmp(kcontrol->id.name, "MultiMedia", 10) &&
+	    session_id + capture_session_offset < MAX_SESSIONS)
+		return session_id + capture_session_offset;
+	return session_id;
+}
+
 static int msm_routing_get_audio_mixer(struct snd_kcontrol *kcontrol,
 				       struct snd_ctl_elem_value *ucontrol)
 {
@@ -465,7 +478,7 @@ static int msm_routing_get_audio_mixer(struct snd_kcontrol *kcontrol,
 	int session_id = mc->shift;
 	struct snd_soc_component *c = snd_soc_dapm_to_component(dapm);
 	struct msm_routing_data *priv = dev_get_drvdata(c->dev);
-	struct session_data *session = &priv->sessions[session_id];
+	struct session_data *session = &priv->sessions[mixer_session(kcontrol, session_id)];
 
 	guard(mutex)(&routing_lock);
 	if (session->port_id == mc->reg)
@@ -488,7 +501,7 @@ static int msm_routing_put_audio_mixer(struct snd_kcontrol *kcontrol,
 	bool enable = !!ucontrol->value.integer.value[0];
 	int be_id = mc->reg;
 	int session_id = mc->shift;
-	struct session_data *session = &data->sessions[session_id];
+	struct session_data *session = &data->sessions[mixer_session(kcontrol, session_id)];
 	struct snd_card *card = c->card->snd_card;
 	unsigned int previous;
 
