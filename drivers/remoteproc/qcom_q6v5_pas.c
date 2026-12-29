@@ -59,6 +59,9 @@ struct qcom_pas_data {
 	int region_assign_count;
 	bool region_assign_shared;
 	int region_assign_vmid;
+
+	/* kBps kept on the interconnect path after handover, until stop */
+	u32 icc_held_peak;
 };
 
 struct qcom_pas {
@@ -379,15 +382,69 @@ static void qcom_pas_handover(struct qcom_q6v5 *q6v5)
 	qcom_pas_pds_disable(pas, pas->proxy_pds, pas->proxy_pd_count);
 }
 
+/*
+ * As msm-5.4 pil_shutdown_trusted(): hold the proxy votes the start path
+ * takes while TZ shuts the remote down. After a watchdog bite the remote's
+ * own votes are gone, and TZ touching its unpowered registers stalls the
+ * CPU in the secure world.
+ */
+static int qcom_pas_shutdown_votes_enable(struct qcom_pas *pas)
+{
+	int ret;
+
+	ret = qcom_pas_pds_enable(pas, pas->proxy_pds, pas->proxy_pd_count);
+	if (ret < 0)
+		return ret;
+
+	ret = clk_prepare_enable(pas->xo);
+	if (ret)
+		goto disable_proxy_pds;
+
+	ret = clk_prepare_enable(pas->aggre2_clk);
+	if (ret)
+		goto disable_xo_clk;
+
+	if (pas->cx_supply) {
+		ret = regulator_enable(pas->cx_supply);
+		if (ret)
+			goto disable_aggre2_clk;
+	}
+
+	if (pas->px_supply) {
+		ret = regulator_enable(pas->px_supply);
+		if (ret)
+			goto disable_cx_supply;
+	}
+
+	return 0;
+
+disable_cx_supply:
+	if (pas->cx_supply)
+		regulator_disable(pas->cx_supply);
+disable_aggre2_clk:
+	clk_disable_unprepare(pas->aggre2_clk);
+disable_xo_clk:
+	clk_disable_unprepare(pas->xo);
+disable_proxy_pds:
+	qcom_pas_pds_disable(pas, pas->proxy_pds, pas->proxy_pd_count);
+
+	return ret;
+}
+
 static int qcom_pas_stop(struct rproc *rproc)
 {
 	struct qcom_pas *pas = rproc->priv;
 	int handover;
+	int votes;
 	int ret;
 
 	ret = qcom_q6v5_request_stop(&pas->q6v5, pas->sysmon);
 	if (ret == -ETIMEDOUT)
 		dev_err(pas->dev, "timed out on wait\n");
+
+	votes = qcom_pas_shutdown_votes_enable(pas);
+	if (votes)
+		dev_err(pas->dev, "failed to vote for shutdown: %d\n", votes);
 
 	ret = qcom_scm_pas_shutdown(pas->pas_id);
 	if (ret && pas->decrypt_shutdown)
@@ -401,6 +458,10 @@ static int qcom_pas_stop(struct rproc *rproc)
 		if (ret)
 			dev_err(pas->dev, "failed to shutdown dtb: %d\n", ret);
 	}
+
+	/* drops the shutdown votes taken above, same set as the handover */
+	if (!votes)
+		qcom_pas_handover(&pas->q6v5);
 
 	handover = qcom_q6v5_unprepare(&pas->q6v5);
 	if (handover)
@@ -768,6 +829,7 @@ static int qcom_pas_probe(struct platform_device *pdev)
 			     desc->load_state, qcom_pas_handover);
 	if (ret)
 		goto detach_proxy_pds;
+	pas->q6v5.held_peak = desc->icc_held_peak;
 
 	qcom_add_glink_subdev(rproc, &pas->glink_subdev, desc->ssr_name);
 	qcom_add_smd_subdev(rproc, &pas->smd_subdev);
@@ -1037,6 +1099,27 @@ static const struct qcom_pas_data sm8150_cdsp_resource = {
 	.ssr_name = "cdsp",
 	.sysmon_name = "cdsp",
 	.ssctl_id = 0x17,
+};
+
+/*
+ * With its interconnect providers synced, the sm8150 CDSP's path to memory
+ * (compute_noc, BCM CO0) otherwise falls to the keepalive floor once the boot
+ * vote is handed over. Running at that level, CDSP traffic delays the CPUs.
+ */
+static const struct qcom_pas_data sm8150_cdsp_held_resource = {
+	.crash_reason_smem = 601,
+	.firmware_name = "cdsp.mdt",
+	.pas_id = 18,
+	.auto_boot = true,
+	.proxy_pd_names = (char*[]){
+		"cx",
+		NULL
+	},
+	.load_state = "cdsp",
+	.ssr_name = "cdsp",
+	.sysmon_name = "cdsp",
+	.ssctl_id = 0x17,
+	.icc_held_peak = 1200000,
 };
 
 static const struct qcom_pas_data sm8250_cdsp_resource = {
@@ -1503,7 +1586,7 @@ static const struct of_device_id qcom_pas_of_match[] = {
 	{ .compatible = "qcom,sm6375-cdsp-pas", .data = &sm8150_cdsp_resource},
 	{ .compatible = "qcom,sm6375-mpss-pas", .data = &sm6375_mpss_resource},
 	{ .compatible = "qcom,sm8150-adsp-pas", .data = &sm8150_adsp_resource},
-	{ .compatible = "qcom,sm8150-cdsp-pas", .data = &sm8150_cdsp_resource},
+	{ .compatible = "qcom,sm8150-cdsp-pas", .data = &sm8150_cdsp_held_resource},
 	{ .compatible = "qcom,sm8150-mpss-pas", .data = &mpss_resource_init},
 	{ .compatible = "qcom,sm8150-slpi-pas", .data = &sdm845_slpi_resource_init},
 	{ .compatible = "qcom,sm8250-adsp-pas", .data = &sm8250_adsp_resource},
