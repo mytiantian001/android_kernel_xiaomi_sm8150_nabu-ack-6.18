@@ -166,8 +166,8 @@ static const char * const npu_exclude_rate_clocks[] = {
 
 static const struct npu_irq npu_irq_info[NPU_MAX_IRQ] = {
 	{"ipc_irq", 0, IRQF_TRIGGER_HIGH},
-	{"error_irq", 0, IRQF_TRIGGER_RISING | IRQF_ONESHOT},
-	{"wdg_bite_irq", 0, IRQF_TRIGGER_RISING | IRQF_ONESHOT},
+	{"error_irq", 0, IRQF_TRIGGER_RISING},
+	{"wdg_bite_irq", 0, IRQF_TRIGGER_RISING},
 };
 
 /* -------------------------------------------------------------------------
