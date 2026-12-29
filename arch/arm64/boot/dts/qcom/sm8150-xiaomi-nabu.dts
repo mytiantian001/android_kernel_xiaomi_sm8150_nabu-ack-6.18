@@ -49,6 +49,10 @@
 		wifi0 = &wifi;
 	};
 
+	thermal-message {
+		board-sensor = "pm8150b-thermal";
+	};
+
 	reserved-memory {
 		#address-cells = <2>;
 		#size-cells = <2>;

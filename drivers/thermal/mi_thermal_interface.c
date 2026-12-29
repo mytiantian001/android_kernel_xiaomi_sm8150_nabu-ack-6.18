@@ -127,6 +127,7 @@ static unsigned int find_next_max(struct cpufreq_frequency_table *table,
 	return max;
 }
 
+static void destory_thermal_cpu(void);
 static int cpu_thermal_init(void)
 {
 	int cpu, ret;
@@ -141,11 +142,10 @@ static int cpu_thermal_init(void)
 		req = &per_cpu(qos_req, cpu);
 		policy = cpufreq_cpu_get(cpu);
 		if (!policy) {
-			pr_err("%s: cpufreq policy not found for cpu%d\n",
-			       __func__, cpu);
+			destory_thermal_cpu();
 			return -ESRCH;
 		}
-		pr_err("%s cpu=%d\n", __func__, cpu);
+		pr_info("%s cpu=%d\n", __func__, cpu);
 
 		i = cpufreq_table_count_valid_entries(policy);
 		if (!i) {
@@ -633,12 +633,28 @@ static void usb_online_work(struct work_struct *work)
 }
 #endif
 
+static struct delayed_work cpu_thermal_retry_work;
+static int cpu_thermal_retry_count;
+
+static void cpu_thermal_retry_fn(struct work_struct *work)
+{
+	int ret = cpu_thermal_init();
+	if (ret == -ESRCH && ++cpu_thermal_retry_count < 20) {
+		schedule_delayed_work(&cpu_thermal_retry_work, msecs_to_jiffies(500));
+		return;
+	}
+	if (ret < 0)
+		pr_err("%s: cpu_thermal_init failed after %d retries (%d)\n", __func__, cpu_thermal_retry_count, ret);
+	else
+		pr_info("%s: cpu_thermal_init succeeded (retries=%d)\n", __func__, cpu_thermal_retry_count);
+}
+
 static int __init mi_thermal_interface_init(void)
 {
 	int result;
 
-
-	cpu_thermal_init();
+	INIT_DELAYED_WORK(&cpu_thermal_retry_work, cpu_thermal_retry_fn);
+	schedule_delayed_work(&cpu_thermal_retry_work, msecs_to_jiffies(2000));
 	result = of_parse_thermal_message();
 	if (result)
 		pr_err("%s:Thermal: Can not parse thermal message node, return %d\n",
@@ -660,6 +676,7 @@ static int __init mi_thermal_interface_init(void)
 
 static void __exit mi_thermal_interface_exit(void)
 {
+	cancel_delayed_work_sync(&cpu_thermal_retry_work);
 #ifdef CONFIG_MI_THERMAL_MULTI_CHARGE
 	if (mi_thermal_dev.dev)
 		cancel_delayed_work_sync(&mi_thermal_dev.work);

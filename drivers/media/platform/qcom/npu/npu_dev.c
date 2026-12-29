@@ -509,7 +509,7 @@ int npu_enable_core_power(struct npu_device *npu_dev)
 		if (ret) {
 			dev_err(dev, "pm_runtime_resume_and_get failed: %d\n",
 				ret);
-			goto fail;
+			goto fail_pd;
 		}
 
 		npu_enable_icc_bw(npu_dev);
@@ -517,7 +517,7 @@ int npu_enable_core_power(struct npu_device *npu_dev)
 		if (ret) {
 			npu_disable_icc_bw(npu_dev);
 			pm_runtime_put_sync(dev);
-			goto fail;
+			goto fail_pd;
 		}
 
 		ret = npu_enable_core_clocks(npu_dev);
@@ -525,11 +525,19 @@ int npu_enable_core_power(struct npu_device *npu_dev)
 			npu_disable_regulators(npu_dev);
 			npu_disable_icc_bw(npu_dev);
 			pm_runtime_put_sync(dev);
-			goto fail;
+			goto fail_pd;
 		}
 	}
 	pwr->pwr_vote_num++;
-fail:
+	mutex_unlock(&npu_dev->dev_lock);
+	return 0;
+
+fail_pd:
+	if (npu_dev->pd_list && npu_dev->pd_list->num_pds >= 2) {
+		pm_runtime_put_sync(npu_dev->pd_list->pd_devs[0]);
+		pm_runtime_put_sync(npu_dev->pd_list->pd_devs[1]);
+		dev_pm_domain_set_performance_state(npu_dev->pd_list->pd_devs[1], 0);
+	}
 	mutex_unlock(&npu_dev->dev_lock);
 
 	return ret;
@@ -1911,6 +1919,9 @@ static int npu_irq_init(struct npu_device *npu_dev)
 static int npu_hw_info_init(struct npu_device *npu_dev)
 {
 	int rc = 0;
+
+	if (ktime_get_boottime_seconds() < 25)
+		return -EBUSY;
 
 	rc = npu_enable_core_power(npu_dev);
 	if (rc) {
