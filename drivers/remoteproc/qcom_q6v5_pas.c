@@ -62,6 +62,12 @@ struct qcom_pas_data {
 
 	/* kBps kept on the interconnect path after handover, until stop */
 	u32 icc_held_peak;
+
+	/*
+	 * Keep the proxy power domain devices out of system suspend: the
+	 * remote votes them itself while it runs.
+	 */
+	bool proxy_pds_syscore;
 };
 
 struct qcom_pas {
@@ -744,7 +750,7 @@ static int qcom_pas_probe(struct platform_device *pdev)
 	struct rproc *rproc;
 	const char *fw_name, *dtb_fw_name = NULL;
 	const struct rproc_ops *ops = &qcom_pas_ops;
-	int ret;
+	int ret, i;
 
 	desc = of_device_get_match_data(&pdev->dev);
 	if (!desc)
@@ -824,6 +830,17 @@ static int qcom_pas_probe(struct platform_device *pdev)
 	if (ret < 0)
 		goto unassign_mem;
 	pas->proxy_pd_count = ret;
+
+	/*
+	 * After handover the proxy votes are dropped and the virtual genpd
+	 * devices sit runtime suspended. In system suspend genpd's noirq
+	 * callbacks then power the remote's CX/MSS domains off and back on
+	 * underneath it; on sm8150 the running modem does not survive that.
+	 */
+	if (desc->proxy_pds_syscore && pas->proxy_pd_count > 1) {
+		for (i = 0; i < pas->proxy_pd_count; i++)
+			dev_pm_syscore_device(pas->proxy_pds[i], true);
+	}
 
 	ret = qcom_q6v5_init(&pas->q6v5, pdev, rproc, desc->crash_reason_smem,
 			     desc->load_state, qcom_pas_handover);
@@ -1268,6 +1285,7 @@ static const struct qcom_pas_data mpss_resource_init = {
 		"mss",
 		NULL
 	},
+	.proxy_pds_syscore = true,
 	.load_state = "modem",
 	.ssr_name = "mpss",
 	.sysmon_name = "modem",
