@@ -12,7 +12,6 @@
 #include <linux/of.h>
 #include <linux/of_graph.h>
 #include <linux/regulator/consumer.h>
-#include <linux/workqueue.h>
 
 #include <video/mipi_display.h>
 
@@ -36,7 +35,6 @@ struct panel_info {
 	struct backlight_device *backlight;
 	struct regulator *vddio;
 	bool gesture_kept_on;
-	struct delayed_work dimming_work;
 };
 
 static bool nabu_panel_gesture_wakeup;
@@ -642,23 +640,6 @@ static int elish_csot_init_sequence(struct panel_info *pinfo)
 	return dsi_ctx.accum_err;
 }
 
-static void nabu_dimming_work_fn(struct work_struct *work)
-{
-	struct panel_info *pinfo = container_of(to_delayed_work(work), struct panel_info, dimming_work);
-	struct mipi_dsi_device *dsi0 = pinfo->dsi[0];
-	struct mipi_dsi_msg msg = { 0 };
-	u8 cmd[2] = { 0x53, 0x2c };
-	int ret;
-	if (!dsi0 || !dsi0->host) return;
-	msg.channel = dsi0->channel;
-	msg.type = MIPI_DSI_DCS_SHORT_WRITE_PARAM;
-	msg.flags = MIPI_DSI_MSG_USE_LPM;
-	msg.tx_buf = cmd;
-	msg.tx_len = sizeof(cmd);
-	ret = msm_dsi_host_send_cmd_batch(dsi0->host, pinfo->dsi[1] ? pinfo->dsi[1]->host : NULL, &msg, 1);
-	if (ret) dev_warn(&dsi0->dev, "async dimming enable failed: %d\n", ret);
-}
-
 static int nabu_csot_init_sequence(struct panel_info *pinfo)
 {
 	struct mipi_dsi_device *dsi0 = pinfo->dsi[0];
@@ -850,6 +831,7 @@ static int nabu_csot_init_sequence(struct panel_info *pinfo)
 	mipi_dsi_dual_dcs_write_seq_multi(&dsi_ctx, dsi0, dsi1, 0xff, 0x2a);
 	mipi_dsi_dual_dcs_write_seq_multi(&dsi_ctx, dsi0, dsi1, 0xfb, 0x01);
 	mipi_dsi_dual_dcs_write_seq_multi(&dsi_ctx, dsi0, dsi1, 0x9a, 0x03);
+
 	mipi_dsi_dual_dcs_write_seq_multi(&dsi_ctx, dsi0, dsi1, 0xff, 0x10);
 	mipi_dsi_dual_dcs_write_seq_multi(&dsi_ctx, dsi0, dsi1, 0x11);
 	msleep(70);
@@ -868,8 +850,9 @@ static int nabu_csot_init_sequence(struct panel_info *pinfo)
 	 * rate the controller is actually running at (vendor does the same
 	 * from dsi_panel_post_enable on every enable).
 	 */
+	msleep(120);
+	mipi_dsi_dual_dcs_write_seq_multi(&dsi_ctx, dsi0, dsi1, 0x53, 0x2c);
 	nabu_sync_pen_direct(pinfo, msm_dsi_host_dfps_get_fps(dsi0->host));
-	schedule_delayed_work(&pinfo->dimming_work, msecs_to_jiffies(120));
 
 	return 0;
 }
@@ -1470,8 +1453,6 @@ static int nt36523_disable(struct drm_panel *panel)
 	struct panel_info *pinfo = to_panel_info(panel);
 	int i;
 
-	cancel_delayed_work_sync(&pinfo->dimming_work);
-
 	for (i = 0; i < DSI_NUM_MIN + pinfo->desc->is_dual_dsi; i++) {
 		struct mipi_dsi_multi_context dsi_ctx = { .dsi = pinfo->dsi[i]};
 
@@ -1508,7 +1489,6 @@ static void nt36523_remove(struct mipi_dsi_device *dsi)
 {
 	struct panel_info *pinfo = mipi_dsi_get_drvdata(dsi);
 
-	cancel_delayed_work_sync(&pinfo->dimming_work);
 	if (nabu_sync_panel == pinfo) {
 		msm_dfps_sync_pen_hook = NULL;
 		nabu_sync_panel = NULL;
@@ -1630,8 +1610,6 @@ static int nt36523_probe(struct mipi_dsi_device *dsi)
 				     DRM_MODE_CONNECTOR_DSI);
 	if (IS_ERR(pinfo))
 		return PTR_ERR(pinfo);
-
-	INIT_DELAYED_WORK(&pinfo->dimming_work, nabu_dimming_work_fn);
 
 	pinfo->vddio = devm_regulator_get(dev, "vddio");
 	if (IS_ERR(pinfo->vddio))
