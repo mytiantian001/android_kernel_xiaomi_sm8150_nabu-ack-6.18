@@ -613,6 +613,7 @@ struct smb2_chip {
 	unsigned int power_path_reg;
 	unsigned int bat_ov_bit;
 	int apsd_retries;
+	bool apsd_sdp_done;
 	int online_retries;
 	unsigned int icl_ua;
 	bool charge_full;
@@ -1493,6 +1494,7 @@ static void smb2_status_change_work(struct work_struct *work)
 			power_supply_changed(chip->chg_psy);
 		}
 		chip->fake_chg_retries = 0;
+		chip->apsd_sdp_done = false;
 		chip->cp_failed = false;	/* fresh plug may work */
 		chip->cp_gate_logged = false;
 		chip->cp_retries = 0;
@@ -1523,6 +1525,16 @@ static void smb2_status_change_work(struct work_struct *work)
 
 	/* The adapter is online: (re)start the software JEITA monitor. */
 	mod_delayed_work(system_wq, &chip->jeita_work, 0);
+
+	/*
+	 * Do not grab dpdm_reg or re-run APSD once SDP classification has
+	 * already settled for this plug session; extra typec/tx_sig events
+	 * otherwise force ~1.5s re-runs and stall USB/ADB recognition.
+	 */
+	if (chip->apsd_sdp_done) {
+		power_supply_changed(chip->chg_psy);
+		return;
+	}
 
 	/* Release Dp/Dm from the USB PHY so the charger can run APSD/QC. */
 	if (chip->dpdm_reg) {
@@ -1622,6 +1634,8 @@ static void smb2_status_change_work(struct work_struct *work)
 	 * active PC USB (ADB/MTP) sessions every ~2s. (-EAGAIN is already
 	 * retried above when APSD has not settled yet.) */
 	chip->apsd_retries = 0;
+	if (charger_type == POWER_SUPPLY_USB_TYPE_SDP)
+		chip->apsd_sdp_done = true;
 
 	power_supply_changed(chip->chg_psy);
 
