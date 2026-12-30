@@ -56,6 +56,11 @@
 #include <linux/delay.h>
 #include <linux/signal.h>
 #include <linux/dma-buf.h>
+#include <linux/moduleparam.h>
+
+/* Skip cardapp 0x300/0x102 bursts (nabu TZ lockup); keep mtd startup and all other TAs. */
+static uint cardapp_skip_mask = 0x18;
+module_param(cardapp_skip_mask, uint, 0644);
 /* removed for 6.18: #include <linux/ion_kernel.h> */
 #include <linux/compat.h>
 /* 64-bit only on Android 17 */
@@ -1195,27 +1200,19 @@ static void qseecom_ce_icc_vote(void)
 	if (!qseecom.ce_icc_path && !qseecom.prng_ahb_clk)
 		return;
 	mutex_lock(&qseecom.ce_icc_lock);
-	if (qseecom.ce_icc_refcnt++ == 0) {
+	if (!qseecom.ce_icc_refcnt) {
 		if (qseecom.ce_icc_path)
 			icc_set_bw(qseecom.ce_icc_path, 100000, 100000);
 		if (qseecom.prng_ahb_clk)
 			clk_prepare_enable(qseecom.prng_ahb_clk);
+		qseecom.ce_icc_refcnt = 1;
 	}
 	mutex_unlock(&qseecom.ce_icc_lock);
 }
 
 static void qseecom_ce_icc_unvote(void)
 {
-	if (!qseecom.ce_icc_path && !qseecom.prng_ahb_clk)
-		return;
-	mutex_lock(&qseecom.ce_icc_lock);
-	if (qseecom.ce_icc_refcnt > 0 && --qseecom.ce_icc_refcnt == 0) {
-		if (qseecom.prng_ahb_clk)
-			clk_disable_unprepare(qseecom.prng_ahb_clk);
-		if (qseecom.ce_icc_path)
-			icc_set_bw(qseecom.ce_icc_path, 0, 0);
-	}
-	mutex_unlock(&qseecom.ce_icc_lock);
+	/* Keep PRNG AHB clock and CE NoC bw voted on SM8150 (nabu). */
 }
 
 static int qseecom_scm_call(u32 svc_id, u32 tz_cmd_id, const void *cmd_buf,
@@ -1262,7 +1259,7 @@ static int qseecom_dmabuf_cache_operations(struct dma_buf *dmabuf,
 
 	switch (cache_op) {
 	case QSEECOM_CACHE_CLEAN:
-		dma_buf_end_cpu_access(dmabuf, DMA_TO_DEVICE);
+		dma_buf_end_cpu_access(dmabuf, DMA_BIDIRECTIONAL);
 		break;
 	case QSEECOM_CACHE_INVALIDATE:
 		dma_buf_begin_cpu_access(dmabuf, DMA_FROM_DEVICE);
@@ -3693,6 +3690,22 @@ static int __qseecom_send_cmd(struct qseecom_dev_handle *data,
 		if (ret) {
 			pr_err("cache operation failed %d\n", ret);
 			return ret;
+		}
+	}
+
+	if (!memcmp(data->client.app_name, "cardapp", strlen("cardapp"))) {
+		u32 w[2] = { 0 }, ccmd = 0, bit = (1U << 5);
+		if (req->cmd_req_len >= 8 && !copy_from_user(w, req->cmd_req_buf, 8))
+			ccmd = w[1];
+		if (ccmd == 0xb001) bit = (1U << 0);
+		else if (ccmd == 0x0) bit = (1U << 1);
+		else if (ccmd == 0x8003) bit = (1U << 2);
+		else if (ccmd == 0x300) bit = (1U << 3);
+		else if (ccmd == 0x102) bit = (1U << 4);
+		if (cardapp_skip_mask & bit) {
+			pr_info_ratelimited("qseecom: skip cardapp cmd=0x%x (mask=0x%x)\n", ccmd, cardapp_skip_mask);
+			ret = -EOPNOTSUPP;
+			goto exit;
 		}
 	}
 
@@ -9236,6 +9249,11 @@ static int qseecom_probe(struct platform_device *pdev)
 		} else {
 			pr_warn("qseecom.qsee_reentrancy_support = %d\n",
 				qseecom.qsee_reentrancy_support);
+		}
+		/* Force single-flight TZ execution on 6.18 (nabu). */
+		if (qseecom.qsee_reentrancy_support) {
+			pr_info("qseecom: forcing qsee_reentrancy_support %u -> 0\n", qseecom.qsee_reentrancy_support);
+			qseecom.qsee_reentrancy_support = 0;
 		}
 
 		qseecom.enable_key_wrap_in_ks =
