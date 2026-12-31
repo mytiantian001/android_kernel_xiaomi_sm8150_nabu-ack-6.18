@@ -133,6 +133,8 @@ struct msm_gem_vm {
 
 	/** @managed: is this a kernel managed VM? */
 	bool managed;
+	u64 va_pad;
+	struct sg_table *pad_sgt;
 
 	/**
 	 * @unusable: True if the VM has turned unusable because something
@@ -159,6 +161,7 @@ msm_gem_vm_create(struct drm_device *drm, struct msm_mmu *mmu, const char *name,
 
 void msm_gem_vm_close(struct drm_gpuvm *gpuvm);
 void msm_gem_vm_unusable(struct drm_gpuvm *gpuvm);
+void msm_gem_vm_set_va_pad(struct drm_gpuvm *gpuvm, u64 va_pad);
 
 struct msm_fence_context;
 

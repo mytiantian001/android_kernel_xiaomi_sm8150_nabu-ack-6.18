@@ -50,6 +50,7 @@ struct a6xx_info {
 	u32 gmu_cgc_mode;
 	u32 prim_fifo_threshold;
 	const struct a6xx_bcm *bcms;
+	u64 va_pad;
 };
 
 struct a6xx_gpu {
