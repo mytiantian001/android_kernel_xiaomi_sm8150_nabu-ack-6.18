@@ -697,9 +697,9 @@ bool msm_dsi_manager_dfps_can_switch(const struct drm_crtc_state *old,
 	    !master || !master->host || !master->encoder ||
 	    !slave || !slave->host || master->dev != new->crtc->dev ||
 	    !old->active || !new->active || !old->enable || !new->enable ||
-	    new->active_changed || new->connectors_changed || new->color_mgmt_changed ||
+	    new->active_changed || new->connectors_changed ||
 	    new->self_refresh_active || old->self_refresh_active ||
-	    old->ctm != new->ctm || old->encoder_mask != new->encoder_mask ||
+	    !!old->ctm != !!new->ctm || old->encoder_mask != new->encoder_mask ||
 	    new->encoder_mask != drm_encoder_mask(master->encoder) ||
 	    old->connector_mask != new->connector_mask || hweight32(new->connector_mask) != 1 ||
 	    old->mode.vtotal == new->mode.vtotal || old->mode.clock != new->mode.clock)
