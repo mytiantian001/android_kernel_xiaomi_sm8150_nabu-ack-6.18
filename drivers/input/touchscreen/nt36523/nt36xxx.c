@@ -2377,6 +2377,7 @@ static int nvt_drm_notifier_callback(struct notifier_block *self,
 			cancel_work_sync(&ts_data->resume_work);
 			queue_work(ts_data->event_wq,
 				   &ts_data->suspend_work);
+			flush_work(&ts_data->suspend_work);
 		}
 	} else if (event == MI_DRM_EVENT_BLANK) {
 		if (blank == MI_DRM_BLANK_UNBLANK) {

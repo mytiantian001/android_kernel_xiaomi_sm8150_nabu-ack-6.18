@@ -21,6 +21,7 @@
 #include <drm/drm_mipi_dsi.h>
 #include <drm/drm_modes.h>
 #include <drm/drm_panel.h>
+#include <drm/drm_notifier.h>
 
 #include "../msm/msm_kms.h"
 
@@ -1524,8 +1525,16 @@ static int nt36523_disable(struct drm_panel *panel)
 	struct panel_info *pinfo = to_panel_info(panel);
 	int i;
 
+	enum drm_notifier_data notifier_data = MI_DRM_BLANK_POWERDOWN;
+
 	cancel_delayed_work_sync(&pinfo->dimming_work);
 	nabu_disable_dfps(pinfo);
+
+	/*
+	 * Notify touch driver synchronously before Display Off / Sleep In so
+	 * NT36523 TDDI accepts wakeup gesture mode (0x13) while still active.
+	 */
+	mi_drm_notifier_call_chain(MI_DRM_EARLY_EVENT_BLANK, &notifier_data);
 
 	for (i = 0; i < DSI_NUM_MIN + pinfo->desc->is_dual_dsi; i++) {
 		struct mipi_dsi_multi_context dsi_ctx = { .dsi = pinfo->dsi[i]};
