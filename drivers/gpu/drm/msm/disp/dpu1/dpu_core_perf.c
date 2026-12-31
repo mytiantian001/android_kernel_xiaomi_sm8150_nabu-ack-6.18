@@ -280,6 +280,8 @@ static int _dpu_core_perf_crtc_update_bus(struct dpu_kms *kms,
 
 		avg_bw = div_u64(perf.bw_ctl, 1000); /*Bps_to_icc*/
 		peak_bw = perf.max_per_pipe_ib;
+		if (avg_bw)
+			peak_bw = max_t(u32, peak_bw, min_t(u32, avg_bw * 2, kms->perf.perf_cfg->max_bw_high));
 	}
 
 	avg_bw /= kms->num_paths;

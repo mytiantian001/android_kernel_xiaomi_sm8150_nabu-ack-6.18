@@ -653,6 +653,28 @@
 	};
 };
 
+&gpu_opp_table {
+	opp-675000000 {
+		opp-peak-kBps = <8368000>;
+	};
+
+	opp-585000000 {
+		opp-peak-kBps = <7216000>;
+	};
+
+	opp-499200000 {
+		opp-peak-kBps = <6220000>;
+	};
+
+	opp-427000000 {
+		opp-peak-kBps = <5184000>;
+	};
+
+	opp-345000000 {
+		opp-peak-kBps = <4068000>;
+	};
+};
+
 &i2c0 {
 	status = "okay";
 	clock-frequency = <400000>;

@@ -418,6 +418,23 @@ end:
 	return rc;
 }
 
+static struct led_trigger *cam_flash_fallback_trig;
+
+void cam_flash_fallback_trig_init(void)
+{
+	if (!cam_flash_fallback_trig)
+		led_trigger_register_simple("cam-flash", &cam_flash_fallback_trig);
+}
+
+void cam_flash_fallback_trig_exit(void)
+{
+	if (cam_flash_fallback_trig) {
+		led_trigger_event(cam_flash_fallback_trig, LED_OFF);
+		led_trigger_unregister_simple(cam_flash_fallback_trig);
+		cam_flash_fallback_trig = NULL;
+	}
+}
+
 static int cam_flash_ops(struct cam_flash_ctrl *flash_ctrl,
 	struct cam_flash_frame_setting *flash_data, enum camera_flash_opcode op)
 {
@@ -434,6 +451,11 @@ static int cam_flash_ops(struct cam_flash_ctrl *flash_ctrl,
 		flash_ctrl->soc_info.soc_private;
 
 	if (op == CAMERA_SENSOR_FLASH_OP_FIRELOW) {
+		if (flash_ctrl->torch_num_sources == 0 && cam_flash_fallback_trig) {
+			int ma = flash_data->led_current_ma[0];
+			int br = ma > 0 ? min_t(int, max_t(int, ma * 255 / 200, 32), 255) : 128;
+			led_trigger_event(cam_flash_fallback_trig, br);
+		}
 		for (i = 0; i < flash_ctrl->torch_num_sources; i++) {
 			if (flash_ctrl->torch_trigger[i]) {
 				max_current = soc_private->torch_max_current[i];
@@ -449,6 +471,8 @@ static int cam_flash_ops(struct cam_flash_ctrl *flash_ctrl,
 				flash_ctrl->torch_trigger[i], curr);
 		}
 	} else if (op == CAMERA_SENSOR_FLASH_OP_FIREHIGH) {
+		if (flash_ctrl->flash_num_sources == 0 && cam_flash_fallback_trig)
+			led_trigger_event(cam_flash_fallback_trig, 255);
 		for (i = 0; i < flash_ctrl->flash_num_sources; i++) {
 			if (flash_ctrl->flash_trigger[i]) {
 				max_current = soc_private->flash_max_current[i];
@@ -486,6 +510,10 @@ int cam_flash_off(struct cam_flash_ctrl *flash_ctrl)
 	if (flash_ctrl->switch_trigger)
 		cam_res_mgr_led_trigger_event(flash_ctrl->switch_trigger,
 			(enum led_brightness)LED_SWITCH_OFF);
+
+	if (flash_ctrl->torch_num_sources == 0 && flash_ctrl->flash_num_sources == 0 &&
+	    cam_flash_fallback_trig)
+		led_trigger_event(cam_flash_fallback_trig, LED_OFF);
 
 	flash_ctrl->flash_state = CAM_FLASH_STATE_START;
 	return 0;

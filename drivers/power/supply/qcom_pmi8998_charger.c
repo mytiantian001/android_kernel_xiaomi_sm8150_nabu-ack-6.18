@@ -578,6 +578,7 @@ struct smb2_chip {
 	bool cp_pd;
 	bool cp_pps;
 	unsigned int cp_pps_vbus_uv;
+	unsigned int cp_pps_keepalive_ticks;
 	bool cp_auto;		/* start on a QC adapter without being asked */
 	bool cp_failed;		/* this plug session already failed once */
 	bool cp_gate_logged;	/* told the user the pump is waiting */
@@ -1501,6 +1502,7 @@ static void smb2_status_change_work(struct work_struct *work)
 		chip->cp_pd = false;
 		chip->cp_pps = false;
 		chip->cp_pps_vbus_uv = 0;
+		chip->cp_pps_keepalive_ticks = 0;
 		if (chip->is_smb5)
 			regmap_update_bits(chip->regmap,
 					   chip->base + USBIN_OPTIONS_1_CFG,
@@ -2751,6 +2753,7 @@ static void smb2_cp_stop(struct smb2_chip *chip, const char *why)
 		smb2_tcpm_set(chip, POWER_SUPPLY_PROP_ONLINE, 1);
 		chip->cp_pps = false;
 		chip->cp_pps_vbus_uv = 0;
+		chip->cp_pps_keepalive_ticks = 0;
 	}
 
 	/* hand the battery back to the buck */
@@ -2826,6 +2829,7 @@ static int smb2_cp_start(struct smb2_chip *chip)
 			if (!smb2_tcpm_set(chip, POWER_SUPPLY_PROP_ONLINE, 2)) {
 				chip->cp_pps = true;
 				chip->cp_pps_vbus_uv = target;
+				chip->cp_pps_keepalive_ticks = 0;
 				smb2_tcpm_set(chip, POWER_SUPPLY_PROP_CURRENT_NOW, iin);
 				smb2_tcpm_set(chip, POWER_SUPPLY_PROP_VOLTAGE_NOW, target);
 				for (i = 0; i < 15; i++) {
@@ -3116,6 +3120,7 @@ static void smb2_cp_work(struct work_struct *work)
 		}
 		if (chip->cp_pps) {
 			unsigned int vbat = 0, want_vbus;
+			bool pps_sent = false;
 
 			if (!smb2_batt_get(chip, POWER_SUPPLY_PROP_VOLTAGE_NOW, (int *)&vbat) &&
 			    vbat >= 3000000) {
@@ -3125,9 +3130,18 @@ static void smb2_cp_work(struct work_struct *work)
 				want_vbus = (want_vbus / 20000) * 20000;
 				if (abs((int)want_vbus - (int)chip->cp_pps_vbus_uv) >= 100000) {
 					if (!smb2_tcpm_set(chip, POWER_SUPPLY_PROP_VOLTAGE_NOW,
-							   want_vbus))
+							   want_vbus)) {
 						chip->cp_pps_vbus_uv = want_vbus;
+						chip->cp_pps_keepalive_ticks = 0;
+						pps_sent = true;
+					}
 				}
+			}
+			/* USB PD 3.0 PPS requires a Request heartbeat every <=10s (tPPSTimeout). */
+			if (!pps_sent && ++chip->cp_pps_keepalive_ticks >= 5) {
+				if (!smb2_tcpm_set(chip, POWER_SUPPLY_PROP_VOLTAGE_NOW,
+						   chip->cp_pps_vbus_uv))
+					chip->cp_pps_keepalive_ticks = 0;
 			}
 		}
 	}

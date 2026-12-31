@@ -70,6 +70,108 @@ static struct regmap_config i2c_idtp9418_regmap_config = {
 
 static struct idtp9418_device_info *idtp9418_global_di;
 
+
+static void idtp9418_send_mi_uevent(struct idtp9418_device_info *di)
+{
+	char name_buf[32];
+	char mac_buf[48];
+	char soc_buf[48];
+	char chg_buf[48];
+	char pen_chg_buf[48];
+	char online_buf[32];
+	char cap_buf[32];
+	char *envp[8];
+	u64 ble_mac = 0;
+	int soc = di->is_attached ? di->reverse_pen_soc : 255;
+	int cap = (di->is_attached && di->reverse_pen_soc >= 0) ? di->reverse_pen_soc : 0;
+
+	if (!di || !di->psy)
+		return;
+
+	memcpy(&ble_mac, di->pen_mac, MAC_LEN);
+	scnprintf(name_buf, sizeof(name_buf), "POWER_SUPPLY_NAME=%s", IDT_DRIVER_NAME);
+	scnprintf(mac_buf, sizeof(mac_buf), "POWER_SUPPLY_PEN_MAC=%llx",
+		  (unsigned long long)ble_mac);
+	scnprintf(soc_buf, sizeof(soc_buf), "POWER_SUPPLY_REVERSE_PEN_SOC=%d", soc);
+	scnprintf(chg_buf, sizeof(chg_buf), "POWER_SUPPLY_REVERSE_CHG_STATE=%d",
+		  di->is_charging ? 1 : 0);
+	scnprintf(pen_chg_buf, sizeof(pen_chg_buf), "POWER_SUPPLY_REVERSE_PEN_CHG_STATE=%d",
+		  di->is_charging ? 1 : 0);
+	scnprintf(online_buf, sizeof(online_buf), "POWER_SUPPLY_ONLINE=%d",
+		  di->is_charging ? 1 : 0);
+	scnprintf(cap_buf, sizeof(cap_buf), "POWER_SUPPLY_CAPACITY=%d", cap);
+
+	envp[0] = name_buf;
+	envp[1] = mac_buf;
+	envp[2] = soc_buf;
+	envp[3] = chg_buf;
+	envp[4] = pen_chg_buf;
+	envp[5] = online_buf;
+	envp[6] = cap_buf;
+	envp[7] = NULL;
+
+	kobject_uevent_env(&di->psy->dev.kobj, KOBJ_CHANGE, envp);
+}
+
+static ssize_t pen_mac_show(struct device *dev,
+			    struct device_attribute *attr, char *buf)
+{
+	struct power_supply *psy = dev_get_drvdata(dev);
+	struct idtp9418_device_info *di = power_supply_get_drvdata(psy);
+	u64 ble_mac = 0;
+
+	memcpy(&ble_mac, di->pen_mac, MAC_LEN);
+	return sysfs_emit(buf, "%llx\n", (unsigned long long)ble_mac);
+}
+static DEVICE_ATTR_RO(pen_mac);
+
+static ssize_t reverse_pen_soc_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	struct power_supply *psy = dev_get_drvdata(dev);
+	struct idtp9418_device_info *di = power_supply_get_drvdata(psy);
+
+	return sysfs_emit(buf, "%d\n", di->is_attached ? di->reverse_pen_soc : 255);
+}
+static DEVICE_ATTR_RO(reverse_pen_soc);
+
+static ssize_t reverse_chg_state_show(struct device *dev,
+				      struct device_attribute *attr, char *buf)
+{
+	struct power_supply *psy = dev_get_drvdata(dev);
+	struct idtp9418_device_info *di = power_supply_get_drvdata(psy);
+
+	return sysfs_emit(buf, "%d\n", di->is_charging ? 1 : 0);
+}
+static DEVICE_ATTR_RO(reverse_chg_state);
+
+static ssize_t reverse_pen_chg_state_show(struct device *dev,
+					  struct device_attribute *attr, char *buf)
+{
+	struct power_supply *psy = dev_get_drvdata(dev);
+	struct idtp9418_device_info *di = power_supply_get_drvdata(psy);
+
+	return sysfs_emit(buf, "%d\n", di->is_charging ? 1 : 0);
+}
+static DEVICE_ATTR_RO(reverse_pen_chg_state);
+
+static struct attribute *idtp9418_mi_attrs[] = {
+	&dev_attr_pen_mac.attr,
+	&dev_attr_reverse_pen_soc.attr,
+	&dev_attr_reverse_chg_state.attr,
+	&dev_attr_reverse_pen_chg_state.attr,
+	NULL,
+};
+
+static const struct attribute_group idtp9418_mi_attr_group = {
+	.attrs = idtp9418_mi_attrs,
+};
+
+static const struct attribute_group *idtp9418_mi_attr_groups[] = {
+	&idtp9418_mi_attr_group,
+	NULL,
+};
+
 static void idtp9418_push_event(struct idtp9418_device_info *di, u8 state)
 {
 	struct idtp9418_event evt;
@@ -201,6 +303,7 @@ static void idtp9418_reverse_stop(struct idtp9418_device_info *di)
 	idtp9418_set_reverse_gpio(di, false);
 	di->is_charging = false;
 	power_supply_changed(di->psy);
+	idtp9418_send_mi_uevent(di);
 }
 
 static void idt_set_reverse_fod(struct idtp9418_device_info *di, int mw)
@@ -222,7 +325,10 @@ static void idt_get_reverse_soc(struct idtp9418_device_info *di)
 		dev_err(di->dev, "soc illegal: %d\n", soc);
 		return;
 	}
-	di->reverse_pen_soc = soc;
+	if (di->reverse_pen_soc != soc) {
+		di->reverse_pen_soc = soc;
+		idtp9418_send_mi_uevent(di);
+	}
 }
 
 static void idtp9418_reverse_charge_enable(struct idtp9418_device_info *di)
@@ -237,6 +343,7 @@ static void idtp9418_reverse_charge_enable(struct idtp9418_device_info *di)
 		if (mode & BIT(0)) {
 			di->is_charging = true;
 			power_supply_changed(di->psy);
+			idtp9418_send_mi_uevent(di);
 			return;
 		}
 	}
@@ -251,6 +358,8 @@ static void idtp9418_get_pen_mac(struct idtp9418_device_info *di)
 	rc = idtp9418_read_buffer(di, REG_MAC_ADDR, di->pen_mac, MAC_LEN);
 	if (rc < 0)
 		dev_err(di->dev, "read pen mac error: %d\n", rc);
+	else
+		idtp9418_send_mi_uevent(di);
 }
 
 static void idtp9418_charge_monitor_work(struct work_struct *work)
@@ -690,6 +799,7 @@ static int idtp9418_probe(struct i2c_client *client)
 	psy_desc->property_is_writeable = idtp9418_property_is_writeable;
 
 	idtp_cfg.drv_data = di;
+	idtp_cfg.attr_grp = idtp9418_mi_attr_groups;
 	di->psy = devm_power_supply_register(&client->dev, psy_desc, &idtp_cfg);
 	if (IS_ERR(di->psy)) {
 		dev_err(&client->dev, "Failed to register power supply\n");

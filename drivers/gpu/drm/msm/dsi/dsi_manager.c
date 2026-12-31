@@ -12,6 +12,8 @@
 #include "dsi.h"
 #include "drm/drm_notifier.h"
 #include <linux/export.h>
+#include <linux/delay.h>
+#include <linux/ktime.h>
 #include <linux/workqueue.h>
 
 #define DSI_CLOCK_MASTER	DSI_0
@@ -810,7 +812,16 @@ u32 msm_dsi_manager_dfps_commit_apply(struct drm_device *dev, u32 fps)
 		return 0;
 	}
 
-	msm_dsi_manager_dfps_apply(master, slave, fps, cur_fps);
+	{
+		static ktime_t last_dfps_time;
+		if (last_dfps_time) {
+			s64 elapsed_ms = ktime_ms_delta(ktime_get(), last_dfps_time);
+			if (elapsed_ms >= 0 && elapsed_ms < 150)
+				msleep(150 - elapsed_ms);
+		}
+		msm_dsi_manager_dfps_apply(master, slave, fps, cur_fps);
+		last_dfps_time = ktime_get();
+	}
 
 	return fps;
 }

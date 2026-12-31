@@ -632,8 +632,12 @@ static struct i2c_driver cam_flash_i2c_driver = {
 	},
 };
 
+extern void cam_flash_fallback_trig_init(void);
+extern void cam_flash_fallback_trig_exit(void);
+
 int32_t __init cam_flash_init_module(void)
 {
+	cam_flash_fallback_trig_init();
 	int32_t rc = 0;
 
 	rc = platform_driver_register(&cam_flash_platform_driver);
@@ -650,6 +654,7 @@ int32_t __init cam_flash_init_module(void)
 
 void __exit cam_flash_exit_module(void)
 {
+	cam_flash_fallback_trig_exit();
 	platform_driver_unregister(&cam_flash_platform_driver);
 	i2c_del_driver(&cam_flash_i2c_driver);
 }
