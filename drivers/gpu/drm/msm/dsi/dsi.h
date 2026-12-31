@@ -64,7 +64,7 @@ struct msm_dsi_host;
 int msm_dsi_host_xfer_prepare(struct mipi_dsi_host *host,
 					const struct mipi_dsi_msg *msg);
 void msm_dsi_host_xfer_restore(struct mipi_dsi_host *host,
-					const struct mipi_dsi_msg *msg);
+					const struct mipi_dsi_msg *msg, int status);
 int msm_dsi_host_cmd_tx(struct mipi_dsi_host *host,
 					const struct mipi_dsi_msg *msg);
 int msm_dsi_host_cmd_rx(struct mipi_dsi_host *host,
@@ -73,10 +73,11 @@ void msm_dsi_host_cmd_xfer_commit(struct mipi_dsi_host *host,
 					u32 dma_base, u32 len);
 int msm_dsi_host_enable(struct mipi_dsi_host *host);
 int msm_dsi_host_disable(struct mipi_dsi_host *host);
-int msm_dsi_host_dfps_update(struct mipi_dsi_host *host, u32 new_fps,
-			     bool is_bonded_dsi, bool commit);
+bool msm_dsi_host_dfps_ready(struct mipi_dsi_host *host);
+int msm_dsi_host_dfps_update(struct mipi_dsi_host *host, struct mipi_dsi_host *slave,
+			     const struct drm_display_mode *mode);
 void msm_dsi_host_dfps_latch(struct mipi_dsi_host *host);
-void msm_dsi_host_wait_vfp(struct mipi_dsi_host *host);
+int msm_dsi_manager_dfps_line_count(void);
 u32 msm_dsi_host_dfps_get_fps(struct mipi_dsi_host *host);
 void msm_dsi_host_enable_irq(struct mipi_dsi_host *host);
 void msm_dsi_host_disable_irq(struct mipi_dsi_host *host);

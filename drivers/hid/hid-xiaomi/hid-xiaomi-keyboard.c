@@ -1,12 +1,20 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /*
- * HID driver for the Xiaomi Mi Pad 5 keyboard (Nanosic 8031 USB-pogo bridge).
- * Copyright (c) 2024 Sebastiano Barezzi <seba@sebaubuntu.dev>
+ *  HID driver for the Xiaomi Mi Pad 5 keyboard.
+ *
+ *  Copyright (c) 2024 Sebastiano Barezzi <seba@sebaubuntu.dev>
+ */
+
+/**
+ * This driver is needed to support the Xiaomi Mi Pad 5 keyboard due to their engineering mess.
+ * The keyboard controller is in the tablet, and the keyboard connects through pogo pins.
+ * The controllers appears as a USB HID device, but without being aware of its presence.
+ * The driver, thanks to the original Xiaomi driver needed for power juice, will add and remove the
+ * Linux input device when the keyboard is connected and disconnected.
  */
 
 #include <linux/hid.h>
 #include <linux/input.h>
-#include <linux/jiffies.h>
 #include <linux/list.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -19,223 +27,289 @@
 
 #include "../hid-ids.h"
 
+#define NANOSIC_CTRL		2
+#define NANOSIC_EVENTS		3
 #define NANOSIC_REPORT_LEN	64
-#define NANOSIC_IF_KBD		0
-#define NANOSIC_IF_AUX		1
-#define NANOSIC_IF_CTRL		2
-#define NANOSIC_QUERY_DELAY_MS	150
-#define NANOSIC_IRQ_DEBOUNCE_MS	50
-#define NANOSIC_RETRY_DELAY_MS	400
-#define NANOSIC_MAX_RETRIES	3
+#define NANOSIC_ATTEMPTS	4
 
 struct xiaomi_priv {
 	struct list_head list;
 	struct hid_device *hdev;
 	u8 ifnum;
-	bool is_input_if;
-	bool is_ctrl_if;
+	u8 failures;
 	bool enabled;
 };
 
+/* The tablet has one internal 8031 bridge with four USB interfaces. */
 static LIST_HEAD(instances);
 static DEFINE_MUTEX(instances_lock);
+static struct hid_device *ctrl;
+
+/* Reports arrive in interrupt context, including during an output report. */
 static DEFINE_SPINLOCK(state_lock);
+static bool powered;
+static bool connected;
+static bool have_state;
+static bool refresh_pending;
+static bool awaiting_reply;
+static unsigned int attempts;
 
-static struct hid_device *ctrl_hdev;
-static bool mcu_powered;
-static bool pogo_connected;
-static bool state_synced;
-static int query_retries;
+static void xiaomi_query(struct work_struct *work);
+static void xiaomi_update_inputs(struct work_struct *work);
+static DECLARE_DELAYED_WORK(query_work, xiaomi_query);
+static DECLARE_DELAYED_WORK(input_work, xiaomi_update_inputs);
 
-static const u8 cmd_get_connect_state[8] = {
-	0x4e, 0x31, 0x80, 0x38, 0xa1, 0x01, 0x01, 0xda,
-};
-
-static void xiaomi_toggle_work_fn(struct work_struct *work);
-static void xiaomi_query_work_fn(struct work_struct *work);
-static DECLARE_WORK(toggle_work, xiaomi_toggle_work_fn);
-static DECLARE_DELAYED_WORK(query_work, xiaomi_query_work_fn);
-
-static bool xiaomi_should_enable_inputs(void)
+static void xiaomi_request_query(unsigned int delay)
 {
 	unsigned long flags;
-	bool enable;
 
 	spin_lock_irqsave(&state_lock, flags);
-	enable = mcu_powered && pogo_connected;
-	spin_unlock_irqrestore(&state_lock, flags);
-	return enable;
-}
-
-static void xiaomi_safe_toggle(struct hid_device *hdev, bool enable)
-{
-	struct xiaomi_priv *priv = hid_get_drvdata(hdev);
-
-	if (!priv->is_input_if || priv->enabled == enable)
-		return;
-
-	if (enable) {
-		if (hid_hw_start(hdev, HID_CONNECT_DEFAULT)) {
-			hid_err(hdev, "hid_hw_start failed\n");
-			return;
-		}
-	} else {
-		hid_hw_stop(hdev);
-	}
-	priv->enabled = enable;
-}
-
-static void xiaomi_toggle_work_fn(struct work_struct *work)
-{
-	struct xiaomi_priv *instance;
-	bool enable = xiaomi_should_enable_inputs();
-
-	mutex_lock(&instances_lock);
-	list_for_each_entry(instance, &instances, list) {
-		if (instance->is_input_if)
-			xiaomi_safe_toggle(instance->hdev, enable);
-	}
-	mutex_unlock(&instances_lock);
-}
-
-static void xiaomi_query_work_fn(struct work_struct *work)
-{
-	u8 *buf;
-	int ret;
-	unsigned long flags;
-	bool need_retry = false;
-
-	buf = kzalloc(NANOSIC_REPORT_LEN, GFP_KERNEL);
-	if (!buf)
-		return;
-	memcpy(buf, cmd_get_connect_state, sizeof(cmd_get_connect_state));
-
-	mutex_lock(&instances_lock);
-	if (ctrl_hdev && mcu_powered) {
-		ret = hid_hw_output_report(ctrl_hdev, buf, NANOSIC_REPORT_LEN);
-		if (ret < 0)
-			hid_warn(ctrl_hdev, "connect state query failed: %d\n", ret);
-	}
-	mutex_unlock(&instances_lock);
-	kfree(buf);
-
-	spin_lock_irqsave(&state_lock, flags);
-	if (mcu_powered && !state_synced && query_retries < NANOSIC_MAX_RETRIES) {
-		query_retries++;
-		need_retry = true;
+	if (powered) {
+		refresh_pending = true;
+		awaiting_reply = false;
+		attempts = NANOSIC_ATTEMPTS;
+		mod_delayed_work(system_freezable_wq, &query_work, msecs_to_jiffies(delay));
 	}
 	spin_unlock_irqrestore(&state_lock, flags);
-
-	if (need_retry)
-		schedule_delayed_work(&query_work,
-				      msecs_to_jiffies(NANOSIC_RETRY_DELAY_MS));
 }
-
-void xiaomi_keyboard_connection_change(bool powered)
-{
-	struct xiaomi_priv *instance;
-	unsigned long flags;
-	bool has_ctrl;
-
-	spin_lock_irqsave(&state_lock, flags);
-	mcu_powered = powered;
-	if (!powered) {
-		pogo_connected = false;
-		state_synced = false;
-		query_retries = 0;
-	}
-	spin_unlock_irqrestore(&state_lock, flags);
-
-	mutex_lock(&instances_lock);
-	has_ctrl = (ctrl_hdev != NULL);
-	if (!powered) {
-		list_for_each_entry(instance, &instances, list) {
-			if (instance->is_input_if)
-				xiaomi_safe_toggle(instance->hdev, false);
-		}
-	}
-	mutex_unlock(&instances_lock);
-
-	if (powered && has_ctrl)
-		mod_delayed_work(system_wq, &query_work,
-				 msecs_to_jiffies(NANOSIC_QUERY_DELAY_MS));
-}
-EXPORT_SYMBOL_GPL(xiaomi_keyboard_connection_change);
 
 void xiaomi_keyboard_request_state_query(void)
 {
-	unsigned long flags;
-	bool active;
-
-	spin_lock_irqsave(&state_lock, flags);
-	active = mcu_powered;
-	spin_unlock_irqrestore(&state_lock, flags);
-
-	if (active)
-		mod_delayed_work(system_wq, &query_work,
-				 msecs_to_jiffies(NANOSIC_IRQ_DEBOUNCE_MS));
+	xiaomi_request_query(50);
 }
 EXPORT_SYMBOL_GPL(xiaomi_keyboard_request_state_query);
 
 bool xiaomi_keyboard_is_pogo_connected(void)
 {
-	return xiaomi_should_enable_inputs();
+	unsigned long flags;
+	bool state;
+
+	spin_lock_irqsave(&state_lock, flags);
+	state = connected;
+	spin_unlock_irqrestore(&state_lock, flags);
+
+	return state;
 }
 EXPORT_SYMBOL_GPL(xiaomi_keyboard_is_pogo_connected);
+
+static int xiaomi_send_query(struct hid_device *hdev)
+{
+	static const u8 query[] = { 0x4e, 0x31, 0x80, 0x38, 0xa1, 0x01, 0x01, 0xda };
+	struct usb_interface *intf = to_usb_interface(hdev->dev.parent);
+	struct usb_device *udev = interface_to_usbdev(intf);
+	struct usb_endpoint_descriptor *ep;
+	int ret, actual;
+	u8 *buf;
+
+	ret = usb_find_int_out_endpoint(intf->cur_altsetting, &ep);
+	if (ret)
+		return ret;
+	buf = kzalloc(NANOSIC_REPORT_LEN, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+	memcpy(buf, query, sizeof(query));
+	ret = hid_hw_power(hdev, PM_HINT_FULLON);
+	if (!ret) {
+		/* Bound the wait under instances_lock, including on lid close. */
+		ret = usb_interrupt_msg(udev, usb_sndintpipe(udev, usb_endpoint_num(ep)),
+					buf, NANOSIC_REPORT_LEN, &actual, 150);
+		hid_hw_power(hdev, PM_HINT_NORMAL);
+		if (!ret && actual != NANOSIC_REPORT_LEN)
+			ret = -EIO;
+	}
+	kfree(buf);
+	return ret;
+}
+
+static void xiaomi_query(struct work_struct *work)
+{
+	unsigned long flags;
+	int ret;
+
+	guard(mutex)(&instances_lock);
+	spin_lock_irqsave(&state_lock, flags);
+	if (!powered)
+		goto unlock;
+
+	if (!attempts) {
+		/* A silent bridge must not permanently disable a working keyboard. */
+		if (!have_state) {
+			connected = true;
+			mod_delayed_work(system_freezable_wq, &input_work, 0);
+		}
+		goto unlock;
+	}
+	attempts--;
+	refresh_pending = false;
+	awaiting_reply = !!ctrl;
+	spin_unlock_irqrestore(&state_lock, flags);
+
+	if (ctrl) {
+		ret = xiaomi_send_query(ctrl);
+		if (ret)
+			hid_dbg(ctrl, "pogo query failed: %d\n", ret);
+	}
+
+	spin_lock_irqsave(&state_lock, flags);
+	if (attempts || !have_state)
+		queue_delayed_work(system_freezable_wq, &query_work, msecs_to_jiffies(400));
+unlock:
+	spin_unlock_irqrestore(&state_lock, flags);
+}
 
 static int xiaomi_raw_event(struct hid_device *hdev, struct hid_report *report,
 			    u8 *data, int size)
 {
 	struct xiaomi_priv *priv = hid_get_drvdata(hdev);
 	unsigned long flags;
-	bool is_query_rsp, is_async_evt;
-	bool overcharged, valid = false, new_conn = false;
-	bool changed, first_sync;
-	u8 st;
+	bool attached, confirm = false;
+	u8 status;
 
-	if (!priv || priv->is_input_if || size < 10 || data[4] != 0xa2)
+	if (priv->ifnum < NANOSIC_CTRL)
+		return priv->enabled ? 0 : -ENODEV;
+	if (report->type != HID_INPUT_REPORT ||
+	    size < 10 || data[2] != 0x38 || data[4] != 0xa2)
+		return 0;
+	if (!(data[0] == 0x24 && data[3] == 0x80) && data[0] != 0x26)
 		return 0;
 
-	is_query_rsp = (data[0] == 0x24 && data[2] == 0x38 && data[3] == 0x80);
-	is_async_evt = (data[0] == 0x26 && data[2] == 0x38);
-	if (!is_query_rsp && !is_async_evt)
-		return 0;
-
-	st = data[9];
-	overcharged = (size >= 19 && data[18] == 0x01);
-
-	if (overcharged || (st & 0x03) == 0x00 || (st & 0x03) == 0x01 ||
-	    (st & 0x63) == 0x43) {
-		valid = true;
-		new_conn = false;
-	} else if ((st & 0x63) == 0x23) {
-		valid = true;
-		new_conn = true;
-	}
-
-	if (!valid)
+	status = data[9];
+	if ((size >= 19 && data[18] == 1) || !(status & BIT(1)) ||
+	    (status & 0x63) == 0x43)
+		attached = false;
+	else if ((status & 0x63) == 0x23)
+		attached = true;
+	else
 		return 0;
 
 	spin_lock_irqsave(&state_lock, flags);
-	first_sync = !state_synced;
-	state_synced = true;
-	changed = (pogo_connected != new_conn);
-	pogo_connected = new_conn;
-	spin_unlock_irqrestore(&state_lock, flags);
-
-	if (changed || first_sync) {
-		hid_info(hdev, "pogo keyboard %s (if%u state=0x%02x%s)\n",
-			 new_conn ? "connected" : "disconnected",
-			 priv->ifnum, st, overcharged ? ", overcharged" : "");
-		schedule_work(&toggle_work);
+	if (powered) {
+		/* An unsolicited 0x26 event supersedes the previous query. */
+		if (data[0] == 0x24 && !awaiting_reply && have_state) {
+			confirm = connected != attached && !refresh_pending;
+			goto unlock;
+		}
+		awaiting_reply = false;
+		have_state = true;
+		/* A reply in flight cannot satisfy an IRQ we haven't queried yet. */
+		if (!refresh_pending)
+			attempts = 0;
+		if (connected != attached) {
+			connected = attached;
+			mod_delayed_work(system_freezable_wq, &input_work, 0);
+		}
 	}
+unlock:
+	spin_unlock_irqrestore(&state_lock, flags);
+	if (confirm)
+		xiaomi_keyboard_request_state_query();
 	return 0;
 }
+
+/* Keep the transport and HID report ordering alive for the USB lifetime. */
+static void xiaomi_toggle_input(struct xiaomi_priv *priv, bool enable)
+{
+	struct hid_device *hdev = priv->hdev;
+	struct hid_report *report;
+	unsigned int i;
+
+	if (enable) {
+		/* A modifier held across unplug must produce a fresh key press. */
+		list_for_each_entry(report, &hdev->report_enum[HID_INPUT_REPORT].report_list,
+				    list) {
+			for (i = 0; i < report->maxfield; i++) {
+				struct hid_field *field = report->field[i];
+
+				memset(field->value, 0,
+				       sizeof(*field->value) * field->report_count);
+			}
+		}
+		if (hidinput_connect(hdev, 0)) {
+			if (++priv->failures < NANOSIC_ATTEMPTS)
+				mod_delayed_work(system_freezable_wq, &input_work,
+						 msecs_to_jiffies(250));
+			else
+				hid_err(hdev, "cannot register keyboard input\n");
+			return;
+		}
+		hdev->claimed |= HID_CLAIMED_INPUT;
+	} else {
+		hdev->claimed &= ~HID_CLAIMED_INPUT;
+		hidinput_disconnect(hdev);
+	}
+
+	priv->failures = 0;
+	priv->enabled = enable;
+}
+
+static void xiaomi_apply_inputs(void)
+{
+	struct xiaomi_priv *instance;
+	unsigned long flags;
+	bool enable;
+
+	lockdep_assert_held(&instances_lock);
+	spin_lock_irqsave(&state_lock, flags);
+	enable = powered && connected;
+	spin_unlock_irqrestore(&state_lock, flags);
+
+	list_for_each_entry(instance, &instances, list) {
+		struct hid_device *hdev = instance->hdev;
+
+		if (!enable)
+			instance->failures = 0;
+		if (instance->ifnum >= NANOSIC_CTRL || enable == instance->enabled ||
+		    instance->failures >= NANOSIC_ATTEMPTS)
+			continue;
+		/* Remove takes this semaphore before instances_lock. Never wait. */
+		if (down_trylock(&hdev->driver_input_lock)) {
+			mod_delayed_work(system_freezable_wq, &input_work, msecs_to_jiffies(20));
+			continue;
+		}
+		xiaomi_toggle_input(instance, enable);
+		up(&hdev->driver_input_lock);
+	}
+}
+
+static void xiaomi_update_inputs(struct work_struct *work)
+{
+	guard(mutex)(&instances_lock);
+	xiaomi_apply_inputs();
+}
+
+/* Accessories and lid policy own bridge power, independently of attachment. */
+void xiaomi_keyboard_connection_change(bool on)
+{
+	unsigned long flags;
+
+	guard(mutex)(&instances_lock);
+	spin_lock_irqsave(&state_lock, flags);
+	powered = on;
+	if (!on) {
+		connected = false;
+		have_state = false;
+		refresh_pending = false;
+		awaiting_reply = false;
+		attempts = 0;
+	}
+	spin_unlock_irqrestore(&state_lock, flags);
+
+	if (on)
+		xiaomi_request_query(150);
+	else
+		cancel_delayed_work(&query_work);
+	xiaomi_apply_inputs();
+}
+EXPORT_SYMBOL_GPL(xiaomi_keyboard_connection_change);
 
 static int xiaomi_input_configured(struct hid_device *hdev,
 				   struct hid_input *hi)
 {
-	__clear_bit(EV_REL, hi->input->evbit);
+	struct input_dev *input = hi->input;
+
+	// Drop EV_REL, the keyboard doesn't have a touchpad
+	__clear_bit(EV_REL, input->evbit);
+
 	return 0;
 }
 
@@ -243,94 +317,101 @@ static int xiaomi_probe(struct hid_device *hdev, const struct hid_device_id *id)
 {
 	struct usb_interface *intf;
 	struct xiaomi_priv *priv;
-	unsigned long flags;
-	u8 ifnum;
 	int ret;
 
-	if (!hid_is_usb(hdev))
-		return -EINVAL;
-
-	intf = to_usb_interface(hdev->dev.parent);
-	ifnum = intf->cur_altsetting->desc.bInterfaceNumber;
+	if (!hid_is_usb(hdev)) {
+		ret = -EINVAL;
+		goto err_1;
+	}
 
 	priv = kzalloc(sizeof(*priv), GFP_KERNEL);
-	if (!priv)
-		return -ENOMEM;
+	if (!priv) {
+		ret = -ENOMEM;
+		goto err_1;
+	}
 
 	priv->hdev = hdev;
-	priv->ifnum = ifnum;
-	priv->is_input_if = (ifnum == NANOSIC_IF_KBD || ifnum == NANOSIC_IF_AUX);
-	priv->is_ctrl_if = (ifnum == NANOSIC_IF_CTRL);
+	intf = to_usb_interface(hdev->dev.parent);
+	priv->ifnum = intf->cur_altsetting->desc.bInterfaceNumber;
+	if (priv->ifnum > NANOSIC_EVENTS) {
+		ret = -ENODEV;
+		goto err_2;
+	}
+
 	hid_set_drvdata(hdev, priv);
 
 	ret = hid_parse(hdev);
-	if (ret)
-		goto err_free;
+	if (ret) {
+		hid_err(hdev, "hid_parse failed\n");
+		goto err_2;
+	}
 
-	if (!priv->is_input_if) {
-		ret = hid_hw_start(hdev, HID_CONNECT_HIDRAW);
-		if (ret)
-			goto err_free;
+	ret = hid_hw_start(hdev, HID_CONNECT_HIDRAW);
+	if (ret)
+		goto err_2;
+	if (priv->ifnum >= NANOSIC_CTRL) {
 		ret = hid_hw_open(hdev);
 		if (ret) {
 			hid_hw_stop(hdev);
-			goto err_free;
+			goto err_2;
 		}
-		priv->enabled = true;
 	}
 
 	mutex_lock(&instances_lock);
 	list_add(&priv->list, &instances);
-	if (priv->is_ctrl_if) {
-		ctrl_hdev = hdev;
-		spin_lock_irqsave(&state_lock, flags);
-		mcu_powered = true;
-		state_synced = false;
-		query_retries = 0;
-		spin_unlock_irqrestore(&state_lock, flags);
-	} else if (priv->is_input_if) {
-		xiaomi_safe_toggle(hdev, xiaomi_should_enable_inputs());
-	}
+	if (priv->ifnum == NANOSIC_CTRL)
+		ctrl = hdev;
+	xiaomi_request_query(150);
+	mod_delayed_work(system_freezable_wq, &input_work, 0);
 	mutex_unlock(&instances_lock);
 
-	if (priv->is_ctrl_if)
-		mod_delayed_work(system_wq, &query_work,
-				 msecs_to_jiffies(NANOSIC_QUERY_DELAY_MS));
 	return 0;
 
-err_free:
+err_2:
+	hid_set_drvdata(hdev, NULL);
 	kfree(priv);
+err_1:
 	return ret;
 }
 
 static void xiaomi_remove(struct hid_device *hdev)
 {
 	struct xiaomi_priv *priv = hid_get_drvdata(hdev);
-	bool was_ctrl = false;
+	unsigned long flags;
 
 	mutex_lock(&instances_lock);
 	list_del(&priv->list);
-	if (priv->is_ctrl_if && ctrl_hdev == hdev) {
-		ctrl_hdev = NULL;
-		was_ctrl = true;
+	if (ctrl == hdev || list_empty(&instances)) {
+		ctrl = NULL;
+		spin_lock_irqsave(&state_lock, flags);
+		/* Losing IF2 alone says nothing about the physical attachment. */
+		if (list_empty(&instances)) {
+			have_state = false;
+			connected = false;
+		}
+		attempts = 0;
+		refresh_pending = false;
+		awaiting_reply = false;
+		spin_unlock_irqrestore(&state_lock, flags);
+		cancel_delayed_work(&query_work);
+		if (!list_empty(&instances)) {
+			xiaomi_request_query(150);
+			mod_delayed_work(system_freezable_wq, &input_work, 0);
+		}
 	}
-	if (priv->is_input_if)
-		xiaomi_safe_toggle(hdev, false);
 	mutex_unlock(&instances_lock);
 
-	if (was_ctrl)
-		cancel_delayed_work_sync(&query_work);
-
-	if (!priv->is_input_if && priv->enabled) {
+	if (priv->ifnum >= NANOSIC_CTRL)
 		hid_hw_close(hdev);
-		hid_hw_stop(hdev);
-		priv->enabled = false;
-	}
+	hid_hw_stop(hdev);
+	hid_set_drvdata(hdev, NULL);
 	kfree(priv);
 }
 
 static const struct hid_device_id xiaomi_keyboard[] = {
-	{ HID_USB_DEVICE(USB_VENDOR_ID_NANO_IC, 0x3FFC) },
+	{
+		HID_USB_DEVICE(USB_VENDOR_ID_NANO_IC, 0x3FFC),
+	},
 	{}
 };
 MODULE_DEVICE_TABLE(hid, xiaomi_keyboard);
@@ -344,20 +425,19 @@ static struct hid_driver hid_xiaomi_keyboard = {
 	.input_configured = xiaomi_input_configured,
 };
 
-static int __init xiaomi_keyboard_hid_init(void)
+static int __init xiaomi_keyboard_init(void)
 {
 	return hid_register_driver(&hid_xiaomi_keyboard);
 }
+module_init(xiaomi_keyboard_init);
 
-static void __exit xiaomi_keyboard_hid_exit(void)
+static void __exit xiaomi_keyboard_exit(void)
 {
 	hid_unregister_driver(&hid_xiaomi_keyboard);
 	cancel_delayed_work_sync(&query_work);
-	cancel_work_sync(&toggle_work);
+	cancel_delayed_work_sync(&input_work);
 }
-
-module_init(xiaomi_keyboard_hid_init);
-module_exit(xiaomi_keyboard_hid_exit);
+module_exit(xiaomi_keyboard_exit);
 
 MODULE_AUTHOR("Sebastiano Barezzi <seba@sebaubuntu.dev>");
 MODULE_DESCRIPTION("Xiaomi Mi Pad 5 keyboard HID driver");

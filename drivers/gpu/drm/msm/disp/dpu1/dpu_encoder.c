@@ -1513,8 +1513,14 @@ void dpu_encoder_assign_crtc(struct drm_encoder *drm_enc, struct drm_crtc *crtc)
 	spin_lock_irqsave(&dpu_enc->enc_spinlock, lock_flags);
 	/* crtc should always be cleared before re-assigning */
 	WARN_ON(crtc && dpu_enc->crtc);
-	dpu_enc->crtc = crtc;
+	WRITE_ONCE(dpu_enc->crtc, crtc);
 	spin_unlock_irqrestore(&dpu_enc->enc_spinlock, lock_flags);
+}
+
+bool dpu_encoder_assigned_to(struct drm_encoder *drm_enc, struct drm_crtc *crtc)
+{
+	/* Vblank can already hold enc_spinlock. Only compare the pointer. */
+	return READ_ONCE(to_dpu_encoder_virt(drm_enc)->crtc) == crtc;
 }
 
 /**
@@ -2947,43 +2953,49 @@ void dpu_encoder_phys_init(struct dpu_encoder_phys *phys_enc,
  * INTF is what generates the vsync that paces the pipeline, so the refresh
  * rate only really changes once both sides move together.
  */
-/* encoder currently driving a dfps switch, used for the line counter */
-static struct dpu_encoder_virt *dfps_enc;
-
-int msm_dpu_dfps_line_count(void)
+int msm_dpu_dfps_line_count(struct drm_encoder *enc)
 {
 	struct dpu_encoder_phys *phys;
 
-	if (!dfps_enc || !dfps_enc->cur_master)
+	if (!enc)
 		return -1;
 
-	phys = dfps_enc->cur_master;
-	if (!phys->ops.get_line_count)
+	phys = to_dpu_encoder_virt(enc)->cur_master;
+	if (!phys || !phys->ops.get_line_count)
 		return -1;
 
 	return phys->ops.get_line_count(phys);
 }
 
-static void dpu_encoder_virt_dfps_set(struct drm_encoder *enc, u32 fps)
+bool msm_dpu_dfps_ready(struct drm_encoder *enc)
 {
-	struct dpu_encoder_virt *dpu_enc;
+	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(enc);
 	unsigned int i;
 
-	if (!enc)
-		return;
-
-	dpu_enc = to_dpu_encoder_virt(enc);
-	dfps_enc = dpu_enc;
-	if (!dpu_enc->num_phys_encs)
-		return;
+	if (!dpu_enc->cur_master || !dpu_enc->cur_slave || dpu_enc->num_phys_encs != 2)
+		return false;
 
 	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
 		struct dpu_encoder_phys *phys = dpu_enc->phys_encs[i];
 
-		if (phys && phys->ops.dfps_update)
-			phys->ops.dfps_update(phys, fps);
+		if (!phys || !phys->ops.dfps_update || !phys->hw_ctl || !phys->hw_intf ||
+		    !phys->hw_pp || !phys->hw_ctl->ops.setup_intf_cfg ||
+		    !phys->hw_intf->ops.setup_timing_gen ||
+		    !phys->hw_ctl->ops.update_pending_flush_intf ||
+		    phys->intf_mode != INTF_MODE_VIDEO)
+			return false;
 	}
+	return true;
 }
 
-void (*msm_dfps_dpu_hook)(struct drm_encoder *enc, u32 fps) =
-	dpu_encoder_virt_dfps_set;
+void msm_dpu_dfps_set(struct drm_encoder *enc, const struct drm_display_mode *mode)
+{
+	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(enc);
+	unsigned int i;
+
+	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
+		struct dpu_encoder_phys *phys = dpu_enc->phys_encs[i];
+
+		phys->ops.dfps_update(phys, mode);
+	}
+}

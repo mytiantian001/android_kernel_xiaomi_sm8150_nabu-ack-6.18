@@ -539,7 +539,7 @@ static void fastrpc_free_map(struct kref *ref)
 		if (map->attr & FASTRPC_ATTR_SECUREMAP) {
 			struct qcom_scm_vmperm perm;
 			int vmid = fl->cctx->vmperms[0].vmid;
-			u64 src_perms = BIT(QCOM_SCM_VMID_HLOS) | BIT(vmid);
+			u64 src_perms = BIT_ULL(QCOM_SCM_VMID_HLOS) | BIT_ULL(vmid);
 			int err = 0;
 
 			perm.vmid = QCOM_SCM_VMID_HLOS;
@@ -1341,6 +1341,12 @@ static int fastrpc_map_attach(struct fastrpc_user *fl, int fd,
 	struct scatterlist *sgl = NULL;
 	int err = 0, sgl_index = 0;
 
+	/* Secure mappings must have a representable destination before attachment. */
+	if ((attr & FASTRPC_ATTR_SECUREMAP) &&
+	    (!fl->cctx->vmcount ||
+	     (unsigned int)fl->cctx->vmperms[0].vmid >= BITS_PER_TYPE(u64)))
+		return -EINVAL;
+
 	map = kzalloc(sizeof(*map), GFP_KERNEL);
 	if (!map)
 		return -ENOMEM;
@@ -1392,7 +1398,7 @@ static int fastrpc_map_attach(struct fastrpc_user *fl, int fd,
 		 * If subsystem VMIDs are defined in DTSI, then do
 		 * hyp_assign from HLOS to those VM(s)
 		 */
-		u64 src_perms = BIT(QCOM_SCM_VMID_HLOS);
+		u64 src_perms = BIT_ULL(QCOM_SCM_VMID_HLOS);
 		struct qcom_scm_vmperm dst_perms[2] = {0};
 
 		/* without qcom,vmids there is no VM to assign to (VMID 0) */
@@ -1407,13 +1413,14 @@ static int fastrpc_map_attach(struct fastrpc_user *fl, int fd,
 		dst_perms[0].perm = QCOM_SCM_PERM_RW;
 		dst_perms[1].vmid = fl->cctx->vmperms[0].vmid;
 		dst_perms[1].perm = QCOM_SCM_PERM_RWX;
-		map->attr = attr;
 		err = qcom_scm_assign_mem(map->phys, (u64)map->len, &src_perms, dst_perms, 2);
 		if (err) {
 			dev_err(sess->dev, "Failed to assign memory with phys 0x%llx size 0x%llx err %d\n",
 					map->phys, map->len, err);
 			goto get_err;
 		}
+		/* Only reclaim an assignment that actually succeeded. */
+		map->attr = attr;
 	}
 	spin_lock(&fl->lock);
 	list_add_tail(&map->node, &fl->maps);

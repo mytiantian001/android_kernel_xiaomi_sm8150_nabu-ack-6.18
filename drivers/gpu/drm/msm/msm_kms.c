@@ -218,6 +218,8 @@ void msm_drm_kms_unregister(struct device *dev)
 	struct msm_drm_private *priv = platform_get_drvdata(pdev);
 	struct drm_device *ddev = priv->dev;
 
+	if (IS_ENABLED(CONFIG_DRM_MSM_DSI))
+		msm_dsi_manager_dfps_sysfs(ddev, false);
 	drm_atomic_helper_shutdown(ddev);
 }
 
@@ -390,4 +392,6 @@ void msm_drm_kms_post_init(struct device *dev)
 
 	drm_kms_helper_poll_init(ddev);
 	drm_client_setup(ddev, NULL);
+	if (IS_ENABLED(CONFIG_DRM_MSM_DSI))
+		msm_dsi_manager_dfps_sysfs(ddev, true);
 }

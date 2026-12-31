@@ -1667,10 +1667,12 @@ static int gpi_create_i2c_tre(struct gchan *chan, struct gpi_desc *desc,
 
 		tre->dword[3] = u32_encode_bits(TRE_TYPE_GO, TRE_FLAGS_TYPE);
 
-		if (i2c->multi_msg)
-			tre->dword[3] |= u32_encode_bits(1, TRE_FLAGS_LINK);
-		else
+		if (i2c->multi_msg) {
+			/* No TX DMA TRE follows a linked read. Retire GO on EOB. */
+			tre->dword[3] |= TRE_FLAGS_LINK | TRE_FLAGS_IEOB;
+		} else {
 			tre->dword[3] |= u32_encode_bits(1, TRE_FLAGS_CHAIN);
+		}
 	}
 
 	if (i2c->op == I2C_READ || i2c->multi_msg == false) {

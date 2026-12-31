@@ -341,21 +341,20 @@ static int xiaomi_keyboard_pm_resume(struct device *dev)
 
 static void xiaomi_keyboard_pm_complete(struct device *dev)
 {
-	bool need_work, powered_on;
+	bool need_work, powered;
 
 	if (!dev->of_node || !mdata)
 		return;
 
 	mutex_lock(&mdata->lock);
 	mdata->dev_pm_suspended = false;
-	powered_on = mdata->powered_on;
-	need_work = (mdata->user_enabled && !mdata->lid_is_closed) !=
-		    powered_on;
+	powered = mdata->powered_on;
+	need_work = (mdata->user_enabled && !mdata->lid_is_closed) != powered;
 	mutex_unlock(&mdata->lock);
 
 	if (need_work)
 		schedule_work(&mdata->state_work);
-	else if (powered_on)
+	else if (powered)
 		xiaomi_keyboard_request_state_query();
 }
 

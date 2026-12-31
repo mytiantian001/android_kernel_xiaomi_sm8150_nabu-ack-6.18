@@ -5,6 +5,7 @@ config HID_XIAOMI
 
 config XIAOMI_KEYBOARD
 	tristate "Xiaomi Keyboard (HID)"
+	depends on USB_HID
 	select HID_XIAOMI
 	default m
 	help

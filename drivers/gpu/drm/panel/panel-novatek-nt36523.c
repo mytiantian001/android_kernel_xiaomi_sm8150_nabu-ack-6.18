@@ -12,6 +12,7 @@
 #include <linux/of.h>
 #include <linux/of_graph.h>
 #include <linux/regulator/consumer.h>
+#include <linux/workqueue.h>
 
 #include <video/mipi_display.h>
 
@@ -35,6 +36,8 @@ struct panel_info {
 	struct backlight_device *backlight;
 	struct regulator *vddio;
 	bool gesture_kept_on;
+	struct delayed_work dimming_work;
+	bool pen_pending;
 };
 
 static bool nabu_panel_gesture_wakeup;
@@ -82,22 +85,7 @@ static inline struct panel_info *to_panel_info(struct drm_panel *panel)
  */
 static struct panel_info *nabu_sync_panel;
 
-extern int (*msm_dfps_sync_pen_hook)(u32 fps);
-
-/*
- * Forward a refresh-rate change to the TDDI touch half.
- *
- * Called from dfps_store() *after* the atomic commit has switched the timing:
- * the panel is already scanning at the new rate, so the page-0x2A write is
- * consistent with it.  Sending the sequence before the commit leaves the touch
- * IC on the new rate while the panel still runs the old one for a commit
- * interval, and its firmware watchdog trips (`Recover for fw reset, FD`).
- *
- * The 1 ms pause before the page restore is mandatory: three back-to-back
- * writes leave the display IC on page 0x2A while the scan side keeps
- * programming, which shows as a blank panel.
- */
-
+/* Send the new TDDI rate after kickoff and before the DSI timing latch. */
 static int nabu_sync_pen_fps(u32 fps)
 {
 	struct panel_info *pinfo = nabu_sync_panel;
@@ -108,7 +96,7 @@ static int nabu_sync_pen_fps(u32 fps)
 	u8 restore[2] = { 0xff, 0x10 };
 	int ret;
 
-	if (!pinfo || !pinfo->dsi[0])
+	if (!pinfo || !pinfo->dsi[0] || !READ_ONCE(pinfo->panel.prepared))
 		return -ENODEV;
 
 	if (fps != 120 && fps != 60)
@@ -138,16 +126,12 @@ static int nabu_sync_pen_fps(u32 fps)
 	msgs[2] = msgs[0];
 	msgs[2].tx_buf = restore;
 
-	/*
-	 * Exactly the vendor shape: three DCS short writes in one DMA packet,
-	 * no delay between them, released by the controller's line scheduler
-	 * inside the vertical blanking interval.
-	 */
+	/* Keep the page change, rate and restore in the same blanking interval. */
 	ret = msm_dsi_host_send_cmd_batch(dsi->host,
 					  pinfo->dsi[1] ? pinfo->dsi[1]->host : NULL,
 					  msgs, 3);
 
-	pr_info("nabu: sync-pen %u Hz (hw-sched) -> %d\n", fps, ret);
+	dev_dbg(&dsi->dev, "sync-pen %u Hz -> %d\n", fps, ret);
 
 	return ret;
 }
@@ -186,9 +170,12 @@ static int nabu_sync_pen_direct(struct panel_info *pinfo, u32 fps)
 {
 	struct mipi_dsi_device *dsi0, *dsi1;
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = NULL };
-	u8 rate;
+	const u8 page[] = { 0xff, 0x2a };
+	const u8 restore[] = { 0xff, 0x10 };
+	u8 rate_buf[] = { 0x23, 0 };
+	int left, right;
 
-	if (!pinfo || !pinfo->dsi[0])
+	if (!pinfo || !pinfo->dsi[0] || !pinfo->dsi[1])
 		return -ENODEV;
 
 	if (fps != 120 && fps != 60)
@@ -196,11 +183,7 @@ static int nabu_sync_pen_direct(struct panel_info *pinfo, u32 fps)
 
 	dsi0 = pinfo->dsi[0];
 	dsi1 = pinfo->dsi[1];
-	rate = (fps == 120) ? 0x0d : 0x0c;
-
-	u8 page[2] = { 0xff, 0x2a };
-	u8 rate_buf[2] = { 0x23, rate };
-	u8 restore[2] = { 0xff, 0x10 };
+	rate_buf[1] = (fps == 120) ? 0x0d : 0x0c;
 
 	dsi_ctx.dsi = dsi0;
 	mipi_dsi_dual_dcs_write_buffer_multi(&dsi_ctx, dsi0, dsi1, page,
@@ -208,8 +191,11 @@ static int nabu_sync_pen_direct(struct panel_info *pinfo, u32 fps)
 	mipi_dsi_dual_dcs_write_buffer_multi(&dsi_ctx, dsi0, dsi1, rate_buf,
 					     ARRAY_SIZE(rate_buf));
 	usleep_range(1000, 1100);
-	mipi_dsi_dual_dcs_write_buffer_multi(&dsi_ctx, dsi0, dsi1, restore,
-					     ARRAY_SIZE(restore));
+	/* Restore both pages even if a preceding write failed on one link. */
+	left = mipi_dsi_dcs_write_buffer_chatty(dsi0, restore, ARRAY_SIZE(restore));
+	right = mipi_dsi_dcs_write_buffer_chatty(dsi1, restore, ARRAY_SIZE(restore));
+	if (!dsi_ctx.accum_err)
+		dsi_ctx.accum_err = left ?: right;
 
 	if (dsi_ctx.accum_err)
 		dev_warn(&dsi0->dev, "sync-pen reapply (%u Hz) failed: %d\n",
@@ -645,6 +631,8 @@ static int nabu_csot_init_sequence(struct panel_info *pinfo)
 	struct mipi_dsi_device *dsi0 = pinfo->dsi[0];
 	struct mipi_dsi_device *dsi1 = pinfo->dsi[1];
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = NULL };
+	u32 fps;
+
 	/* No datasheet, so write magic init sequence directly */
 	mipi_dsi_dual_dcs_write_seq_multi(&dsi_ctx, dsi0, dsi1, 0xff, 0x10);
 	mipi_dsi_dual_dcs_write_seq_multi(&dsi_ctx, dsi0, dsi1, 0xfb, 0x01);
@@ -849,22 +837,18 @@ static int nabu_csot_init_sequence(struct panel_info *pinfo)
 	msleep(70);
 	mipi_dsi_dual_dcs_write_seq_multi(&dsi_ctx, dsi0, dsi1, 0x29);
 
-	/*
-	 * Vendor runs DISPPARAM_DIMMING (0x53 = 0x2C, BLDIM=1) 120 ms after
-	 * panel-on; the init sequence itself leaves 0x53 at 0x24.  Without
-	 * this switch the panel keeps its own dimming off, which is visible
-	 * at 60 Hz as a faint brightness ripple.
-	 */
+	if (dsi_ctx.accum_err)
+		return dsi_ctx.accum_err;
 
 	/*
 	 * The DDIC was power-cycled and reset for this enable, so its touch
 	 * sync page (0x2A / 0x23) is back at the 120Hz default.  Re-apply the
 	 * rate the controller is actually running at (vendor does the same
-	 * from dsi_panel_post_enable on every enable).
+	 * from dsi_panel_post_enable on every enable). Keep a lit display on
+	 * a touch-only failure and retry before dimming.
 	 */
-	msleep(120);
-	mipi_dsi_dual_dcs_write_seq_multi(&dsi_ctx, dsi0, dsi1, 0x53, 0x2c);
-	nabu_sync_pen_direct(pinfo, msm_dsi_host_dfps_get_fps(dsi0->host));
+	fps = msm_dsi_host_dfps_get_fps(dsi0->host);
+	pinfo->pen_pending = nabu_sync_pen_direct(pinfo, fps) != 0;
 
 	return 0;
 }
@@ -1321,9 +1305,7 @@ static const struct drm_display_mode nabu_csot_modes[] = {
 	{
 		/*
 		 * 60 Hz sibling of the mode above: same pixel clock, same
-		 * porches, vtotal doubled. Exposed so the compositor can offer
-		 * a real refresh-rate choice; the dfps path is what actually
-		 * programs it seamlessly (see msm_dsi_manager_dfps_set()).
+		 * active window and sync widths. Only the front porch grows.
 		 */
 		.clock = (1600 + 88 + 40 + 40) * (2560 + 26 + 4 + 168) * 120 / 1000,
 		.hdisplay = 1600,
@@ -1451,6 +1433,10 @@ static int nt36523_prepare(struct drm_panel *panel)
 		pinfo->gesture_kept_on = false;
 	}
 
+	/* Nabu uses one panel node for both CSOT and Tianma K82 units. */
+	if (pinfo->desc == &nabu_csot_desc)
+		usleep_range(20000, 21000);
+
 	nt36523_reset(pinfo);
 
 	ret = pinfo->desc->init_sequence(pinfo);
@@ -1463,10 +1449,83 @@ static int nt36523_prepare(struct drm_panel *panel)
 	return 0;
 }
 
+static void nabu_enable_dfps(struct panel_info *pinfo)
+{
+	msm_dsi_set_dfps_panel(pinfo->desc->modes, pinfo->desc->num_modes,
+			       nabu_sync_pen_fps);
+}
+
+static void nabu_disable_dfps(struct panel_info *pinfo)
+{
+	if (nabu_sync_panel == pinfo) {
+		msm_dsi_set_dfps_panel(NULL, 0, NULL);
+		nabu_sync_panel = NULL;
+	}
+}
+
+static void nabu_dimming_work(struct work_struct *work)
+{
+	struct panel_info *pinfo = container_of(to_delayed_work(work),
+						struct panel_info, dimming_work);
+	struct mipi_dsi_device *dsi = pinfo->dsi[0];
+	const u8 cmd[] = { MIPI_DCS_WRITE_CONTROL_DISPLAY, 0x2c };
+	const struct mipi_dsi_msg msg = {
+		.channel = dsi->channel,
+		.type = MIPI_DSI_DCS_SHORT_WRITE_PARAM,
+		.flags = MIPI_DSI_MSG_USE_LPM,
+		.tx_buf = cmd,
+		.tx_len = sizeof(cmd),
+	};
+	int i, ret;
+
+	/* No seamless switch can race recovery until the hook is published. */
+	if (pinfo->pen_pending) {
+		ret = nabu_sync_pen_fps(msm_dsi_host_dfps_get_fps(dsi->host));
+		if (ret) {
+			dev_warn(&dsi->dev, "pen recovery failed, keeping full modesets: %d\n",
+				 ret);
+			return;
+		}
+		pinfo->pen_pending = false;
+		nabu_enable_dfps(pinfo);
+	}
+
+	/* Serialize with the pen page switch and send to both panel halves. */
+	for (i = 0; i < 4; i++) {
+		ret = msm_dsi_host_send_cmd_batch(dsi->host, pinfo->dsi[1]->host, &msg, 1);
+		if (ret != -EAGAIN)
+			break;
+		msleep(20);
+	}
+	if (ret)
+		dev_warn(&dsi->dev, "failed to enable dimming: %d\n", ret);
+}
+
+static int nt36523_enable(struct drm_panel *panel)
+{
+	struct panel_info *pinfo = to_panel_info(panel);
+
+	/* CSOT requires 120 ms after display-on before enabling BLDIM. */
+	if (pinfo->desc == &nabu_csot_desc) {
+		if (!panel->prepared)
+			return -EIO;
+		nabu_sync_panel = pinfo;
+		if (!pinfo->pen_pending)
+			nabu_enable_dfps(pinfo);
+		mod_delayed_work(system_freezable_wq, &pinfo->dimming_work,
+				 msecs_to_jiffies(120));
+	}
+
+	return 0;
+}
+
 static int nt36523_disable(struct drm_panel *panel)
 {
 	struct panel_info *pinfo = to_panel_info(panel);
 	int i;
+
+	cancel_delayed_work_sync(&pinfo->dimming_work);
+	nabu_disable_dfps(pinfo);
 
 	for (i = 0; i < DSI_NUM_MIN + pinfo->desc->is_dual_dsi; i++) {
 		struct mipi_dsi_multi_context dsi_ctx = { .dsi = pinfo->dsi[i]};
@@ -1489,25 +1548,32 @@ static int nt36523_unprepare(struct drm_panel *panel)
 {
 	struct panel_info *pinfo = to_panel_info(panel);
 
+	cancel_delayed_work_sync(&pinfo->dimming_work);
+	nabu_disable_dfps(pinfo);
+
 	if (READ_ONCE(nabu_panel_gesture_wakeup)) {
 		pinfo->gesture_kept_on = true;
 		return 0;
 	}
-
 	gpiod_set_value_cansleep(pinfo->reset_gpio, 1);
 	regulator_disable(pinfo->vddio);
 
 	return 0;
 }
 
+static void nt36523_shutdown(struct mipi_dsi_device *dsi)
+{
+	struct panel_info *pinfo = mipi_dsi_get_drvdata(dsi);
+
+	disable_delayed_work_sync(&pinfo->dimming_work);
+	nabu_disable_dfps(pinfo);
+}
+
 static void nt36523_remove(struct mipi_dsi_device *dsi)
 {
 	struct panel_info *pinfo = mipi_dsi_get_drvdata(dsi);
 
-	if (nabu_sync_panel == pinfo) {
-		msm_dfps_sync_pen_hook = NULL;
-		nabu_sync_panel = NULL;
-	}
+	nt36523_shutdown(dsi);
 	drm_panel_remove(&pinfo->panel);
 }
 
@@ -1551,6 +1617,7 @@ static enum drm_panel_orientation nt36523_get_orientation(struct drm_panel *pane
 }
 
 static const struct drm_panel_funcs nt36523_panel_funcs = {
+	.enable = nt36523_enable,
 	.disable = nt36523_disable,
 	.prepare = nt36523_prepare,
 	.unprepare = nt36523_unprepare,
@@ -1626,6 +1693,8 @@ static int nt36523_probe(struct mipi_dsi_device *dsi)
 	if (IS_ERR(pinfo))
 		return PTR_ERR(pinfo);
 
+	INIT_DELAYED_WORK(&pinfo->dimming_work, nabu_dimming_work);
+
 	pinfo->vddio = devm_regulator_get(dev, "vddio");
 	if (IS_ERR(pinfo->vddio))
 		return dev_err_probe(dev, PTR_ERR(pinfo->vddio), "failed to get vddio regulator\n");
@@ -1682,17 +1751,6 @@ static int nt36523_probe(struct mipi_dsi_device *dsi)
 			return dev_err_probe(dev, ret, "Failed to get backlight\n");
 	}
 
-	/*
-	 * TDDI panel: let the dfps path tell the touch controller about
-	 * refresh-rate changes (see nabu_sync_pen_fps above). Install after
-	 * all deferrable lookups have passed, right before attach can
-	 * synchronously bind the DRM device.
-	 */
-	if (pinfo->desc == &nabu_csot_desc) {
-		nabu_sync_panel = pinfo;
-		msm_dfps_sync_pen_hook = nabu_sync_pen_fps;
-	}
-
 	drm_panel_add(&pinfo->panel);
 
 	for (i = 0; i < DSI_NUM_MIN + pinfo->desc->is_dual_dsi; i++) {
@@ -1702,11 +1760,7 @@ static int nt36523_probe(struct mipi_dsi_device *dsi)
 
 		ret = devm_mipi_dsi_attach(dev, pinfo->dsi[i]);
 		if (ret < 0) {
-			if (nabu_sync_panel == pinfo) {
-				msm_dfps_sync_pen_hook = NULL;
-				nabu_sync_panel = NULL;
-			}
-			drm_panel_remove(&pinfo->panel);
+			nt36523_remove(dsi);
 			return dev_err_probe(dev, ret, "cannot attach to DSI%d host.\n", i);
 		}
 	}
@@ -1738,6 +1792,7 @@ MODULE_DEVICE_TABLE(of, nt36523_of_match);
 static struct mipi_dsi_driver nt36523_driver = {
 	.probe = nt36523_probe,
 	.remove = nt36523_remove,
+	.shutdown = nt36523_shutdown,
 	.driver = {
 		.name = "panel-novatek-nt36523",
 		.of_match_table = nt36523_of_match,

@@ -7,13 +7,12 @@
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
+#include <drm/drm_atomic_uapi.h>
 
 #include "msm_kms.h"
 #include "dsi.h"
 #include "drm/drm_notifier.h"
 #include <linux/export.h>
-#include <linux/delay.h>
-#include <linux/ktime.h>
 #include <linux/workqueue.h>
 
 #define DSI_CLOCK_MASTER	DSI_0
@@ -529,6 +528,7 @@ int msm_dsi_manager_cmd_xfer(int id, const struct mipi_dsi_msg *msg)
 	struct mipi_dsi_host *host = msm_dsi->host;
 	bool is_read = (msg->rx_buf && msg->rx_len);
 	bool need_sync = (IS_SYNC_NEEDED() && !is_read);
+	int status = 0;
 	int ret;
 
 	if (!msg->tx_buf || !msg->tx_len)
@@ -559,11 +559,13 @@ int msm_dsi_manager_cmd_xfer(int id, const struct mipi_dsi_msg *msg)
 	ret = is_read ? msm_dsi_host_cmd_rx(host, msg) :
 			msm_dsi_host_cmd_tx(host, msg);
 
-	msm_dsi_host_xfer_restore(host, msg);
+	/* One direct write can trigger both controllers from the master. */
+	status = ret;
+	msm_dsi_host_xfer_restore(host, msg, status);
 
 restore_host0:
 	if (need_sync && msm_dsi1)
-		msm_dsi_host_xfer_restore(msm_dsi1->host, msg);
+		msm_dsi_host_xfer_restore(msm_dsi1->host, msg, status);
 
 	return ret;
 }
@@ -584,8 +586,6 @@ bool msm_dsi_manager_cmd_xfer_trigger(int id, u32 dma_base, u32 len)
 
 	return true;
 }
-
-static void dsi_mgr_dfps_sysfs_add(struct msm_dsi *msm_dsi);
 
 int msm_dsi_manager_register(struct msm_dsi *msm_dsi)
 {
@@ -617,10 +617,6 @@ int msm_dsi_manager_register(struct msm_dsi *msm_dsi)
 			__func__, id, ret);
 		goto fail;
 	}
-
-	/* expose the runtime refresh-rate knob on the master link */
-	if (id == msm_dsim->master_dsi_link_id)
-		dsi_mgr_dfps_sysfs_add(msm_dsi);
 
 	return 0;
 
@@ -655,57 +651,99 @@ const char *msm_dsi_get_te_source(struct msm_dsi *msm_dsi)
 	return msm_dsi->te_source;
 }
 
-/**
- * msm_dsi_manager_dfps_set() - change the panel refresh rate at runtime
- * @new_fps: requested refresh rate in Hz
- *
- * Both links of a bonded DSI pair drive the same panel, so both controllers
- * have to be reprogrammed. The controller-side work lives in
- * msm_dsi_host_dfps_update().
- *
- * Return: 0 on success, negative errno otherwise.
- */
-static int msm_dsi_manager_dfps_apply(struct msm_dsi *master,
-				      struct msm_dsi *slave, u32 fps, u32 cur_fps)
+/* The Nabu CSOT panel registers its exact 60/120 Hz mode pair. */
+static DEFINE_MUTEX(dfps_panel_lock);
+static const struct drm_display_mode *dfps_modes;
+static unsigned int dfps_num_modes;
+static int (*dfps_sync_pen)(u32 fps);
+
+void msm_dsi_set_dfps_panel(const struct drm_display_mode *modes, unsigned int count,
+			    int (*sync_pen)(u32 fps))
 {
+	guard(mutex)(&dfps_panel_lock);
+	dfps_modes = modes;
+	dfps_num_modes = count;
+	dfps_sync_pen = sync_pen;
+}
+EXPORT_SYMBOL_GPL(msm_dsi_set_dfps_panel);
+
+static const struct drm_display_mode *dfps_find_mode(u32 fps)
+{
+	unsigned int i;
+
+	lockdep_assert_held(&dfps_panel_lock);
+	for (i = 0; i < dfps_num_modes; i++)
+		if (drm_mode_vrefresh(&dfps_modes[i]) == fps)
+			return &dfps_modes[i];
+	return NULL;
+}
+
+static bool dfps_matches_panel(const struct drm_crtc_state *state)
+{
+	const struct drm_display_mode *mode = dfps_find_mode(drm_mode_vrefresh(&state->mode));
+
+	return mode && state->mode.clock == mode->clock &&
+	       state->adjusted_mode.clock == mode->clock &&
+	       drm_mode_equal(&state->mode, mode) && drm_mode_equal(&state->adjusted_mode, mode);
+}
+
+bool msm_dsi_manager_dfps_can_switch(const struct drm_crtc_state *old,
+				    const struct drm_crtc_state *new)
+{
+	struct msm_dsi *master = dsi_mgr_get_dsi(msm_dsim_glb.master_dsi_link_id);
+	struct msm_dsi *slave = dsi_mgr_get_other_dsi(msm_dsim_glb.master_dsi_link_id);
+
+	if (!IS_ENABLED(CONFIG_DRM_MSM_DPU) || !IS_BONDED_DSI() ||
+	    !master || !master->host || !master->encoder ||
+	    !slave || !slave->host || master->dev != new->crtc->dev ||
+	    !old->active || !new->active || !old->enable || !new->enable ||
+	    new->active_changed || new->connectors_changed || new->color_mgmt_changed ||
+	    new->self_refresh_active || old->self_refresh_active ||
+	    old->ctm != new->ctm || old->encoder_mask != new->encoder_mask ||
+	    new->encoder_mask != drm_encoder_mask(master->encoder) ||
+	    old->connector_mask != new->connector_mask || hweight32(new->connector_mask) != 1 ||
+	    old->mode.vtotal == new->mode.vtotal || old->mode.clock != new->mode.clock)
+		return false;
+
+	/* Don't inspect hardware bindings while a prior modeset is pending. */
+	if (drm_atomic_crtc_needs_modeset(old) && old->commit &&
+	    !completion_done(&old->commit->hw_done))
+		return false;
+
+	guard(mutex)(&dfps_panel_lock);
+	return dfps_sync_pen && dfps_matches_panel(old) && dfps_matches_panel(new) &&
+	       msm_dsi_host_dfps_ready(master->host) && msm_dsi_host_dfps_ready(slave->host) &&
+	       msm_dpu_dfps_ready(master->encoder);
+}
+
+int msm_dsi_manager_dfps_line_count(void)
+{
+	struct msm_dsi *master = dsi_mgr_get_dsi(msm_dsim_glb.master_dsi_link_id);
+
+	if (!IS_ENABLED(CONFIG_DRM_MSM_DPU) || !master)
+		return -ENODEV;
+	return msm_dpu_dfps_line_count(master->encoder);
+}
+
+int msm_dsi_manager_dfps_commit_apply(const struct drm_display_mode *mode)
+{
+	struct msm_dsi *master = dsi_mgr_get_dsi(msm_dsim_glb.master_dsi_link_id);
+	struct msm_dsi *slave = dsi_mgr_get_other_dsi(msm_dsim_glb.master_dsi_link_id);
 	int ret;
 
-	/*
-	 * Always move the DSI link first, then the DPU INTF.  Programming the
-	 * interface before the controller leaves the pipeline unable to lock
-	 * (measured: vsync collapses to ~3/s right after a 60 -> 120 switch,
-	 * and the panel shows a duplicated image).  The earlier
-	 * direction-dependent ordering did that on the shrink and is wrong.
-	 */
-	/*
-	 * Begin both links (shadow timing armed), move the DPU interface, then
-	 * commit both links.  This mirrors what the vendor gets for free by
-	 * doing the whole switch inside one commit: DSI and INTF always change
-	 * on the same frame.
-	 */
-	ret = msm_dsi_host_dfps_update(master->host, fps, IS_BONDED_DSI(), false);
+	if (!IS_ENABLED(CONFIG_DRM_MSM_DPU) || !master || !slave ||
+	    !master->encoder || !msm_dpu_dfps_ready(master->encoder))
+		return -ENODEV;
+
+	/* Arm both links before updating INTF. Latch only after the flush. */
+	ret = msm_dsi_host_dfps_update(master->host, slave->host, mode);
 	if (ret)
 		return ret;
 
-	if (IS_BONDED_DSI() && slave && slave->host) {
-		ret = msm_dsi_host_dfps_update(slave->host, fps, true, false);
-		if (ret)
-			return ret;
-	}
-
-	if (msm_dfps_dpu_hook && master->encoder)
-		msm_dfps_dpu_hook(master->encoder, fps);
-
-	/* latch is deferred to msm_dsi_manager_dfps_latch() after kickoff */
+	msm_dpu_dfps_set(master->encoder, mode);
 	return 0;
 }
 
-/*
- * Latch the DSI timing programmed by msm_dsi_manager_dfps_commit_apply().
- * Kept separate so it can run *after* commit_modeset_enables() (i.e. after
- * the DPU kickoff): that is the vendor's post-kickoff ordering, and it is
- * what stops the interface and the controller from disagreeing for one frame.
- */
 /*
  * Send the touch sync-pen between the kickoff and the DSI timing latch.
  * Vendor does exactly this (sde_encoder_kickoff: kickoff -> pen -> later
@@ -713,24 +751,24 @@ static int msm_dsi_manager_dfps_apply(struct msm_dsi *master,
  * still in effect; doing it after DB=0 lets the panel process one frame
  * with the new timings but the old internal state - the 60 -> 120 repeat.
  */
-int (*msm_dfps_sync_pen_hook)(u32 fps);
-EXPORT_SYMBOL_GPL(msm_dfps_sync_pen_hook);
-
-void msm_dsi_manager_dfps_pen(struct drm_device *dev, u32 fps)
+int msm_dsi_manager_dfps_pen(struct drm_device *dev, u32 fps)
 {
-	struct msm_dsi *master;
+	int ret;
 
-	master = dsi_mgr_get_dsi(msm_dsim_glb.master_dsi_link_id);
-	if (!master || !master->host || !fps)
-		return;
+	guard(mutex)(&dfps_panel_lock);
+	if (!dfps_sync_pen)
+		return -ENODEV;
 
-	msm_dsi_host_wait_vfp(master->host);
-
-	if (msm_dfps_sync_pen_hook)
-		msm_dfps_sync_pen_hook(fps);
+	ret = dfps_sync_pen(fps);
+	/* A missed blanking window did not fire either DMA. Retry once. */
+	if (ret == -EAGAIN)
+		ret = dfps_sync_pen(fps);
+	if (ret)
+		drm_err(dev, "failed to sync pen to %u Hz: %d\n", fps, ret);
+	return ret;
 }
 
-void msm_dsi_manager_dfps_latch(struct drm_device *dev, u32 fps)
+void msm_dsi_manager_dfps_latch(struct drm_device *dev, u32 fps, int pen_status)
 {
 	struct msm_dsi *master;
 	struct msm_dsi *slave;
@@ -746,84 +784,59 @@ void msm_dsi_manager_dfps_latch(struct drm_device *dev, u32 fps)
 	if (slave && slave->host)
 		msm_dsi_host_dfps_latch(slave->host);
 
-	(void)fps;
-}
-
-static int __maybe_unused msm_dsi_manager_dfps_set(u32 new_fps)
-{
-	struct msm_dsi *master;
-	struct msm_dsi *slave;
-	u32 cur_fps;
-
-	master = dsi_mgr_get_dsi(msm_dsim_glb.master_dsi_link_id);
-	if (!master || !master->host)
-		return -ENODEV;
-
-	slave = IS_BONDED_DSI() ?
-		dsi_mgr_get_other_dsi(msm_dsim_glb.master_dsi_link_id) : NULL;
-
-	cur_fps = msm_dsi_host_dfps_get_fps(master->host);
-	if (!cur_fps || cur_fps == new_fps)
-		return 0;
-
 	/*
-	 * One shot: the panel is a TDDI part and every intermediate timing is
-	 * a window in which the touch controller sees a frame it cannot
-	 * sync to, so stepping the change makes things worse, not better.
+	 * INTF has already switched, so both latches must be released even
+	 * after a command error. Try once at the new timing before hw_done,
+	 * while no subsequent commit can have changed the target rate.
 	 */
-	return msm_dsi_manager_dfps_apply(master, slave, new_fps, cur_fps);
+	if (pen_status) {
+		guard(mutex)(&dfps_panel_lock);
+		if (dfps_sync_pen) {
+			pen_status = dfps_sync_pen(fps);
+			if (pen_status)
+				drm_err(dev, "pen recovery at %u Hz failed: %d\n",
+					fps, pen_status);
+		}
+	}
 }
 
-/*
- * msm_dsi_manager_dfps_commit_apply() - apply a pending dfps change
- * @dev: DRM device
- * @fps: requested refresh rate
- *
- * Called from msm_atomic_commit_tail() after the planes have been programmed
- * and before the flush goes out, so the DSI timing and the DPU interface
- * timing are latched by the same commit instead of one frame apart. That
- * one-frame skew is what the panel shows as a flash when going 60 -> 120.
- */
-u32 msm_dsi_manager_dfps_commit_apply(struct drm_device *dev, u32 fps)
+static int dfps_set_mode(struct drm_atomic_state *state, struct drm_encoder *encoder,
+			 u32 fps, bool *resync)
 {
-	struct msm_dsi *master;
-	struct msm_dsi *slave;
-	u32 cur_fps;
+	struct drm_crtc_state *cs;
+	struct drm_crtc *crtc, *routed = NULL;
+	const struct drm_display_mode *target;
+	struct drm_display_mode mode;
 
-	master = dsi_mgr_get_dsi(msm_dsim_glb.master_dsi_link_id);
-	if (!master || !master->host)
-		return 0;
-
-	slave = IS_BONDED_DSI() ?
-		dsi_mgr_get_other_dsi(msm_dsim_glb.master_dsi_link_id) : NULL;
-
-	cur_fps = msm_dsi_host_dfps_get_fps(master->host);
-	if (!cur_fps)
-		return 0;
-
-	if (cur_fps == fps) {
-		/*
-		 * Same rate: no timing change, but re-apply the touch sync
-		 * page anyway.  The DDIC forgets page 0x2A / reg 0x23 when it
-		 * is powered down on blank; echoing the current rate is the
-		 * cheapest way to put it back without a full dfps switch.
-		 */
-		msm_dsi_manager_dfps_pen(dev, fps);
-		return 0;
-	}
-
-	{
-		static ktime_t last_dfps_time;
-		if (last_dfps_time) {
-			s64 elapsed_ms = ktime_ms_delta(ktime_get(), last_dfps_time);
-			if (elapsed_ms >= 0 && elapsed_ms < 150)
-				msleep(150 - elapsed_ms);
+	if (!encoder)
+		return -ENODEV;
+	/* All modeset locks are held. The legacy encoder link is asynchronous. */
+	drm_for_each_crtc(crtc, state->dev) {
+		if (crtc->state->encoder_mask & drm_encoder_mask(encoder)) {
+			routed = crtc;
+			break;
 		}
-		msm_dsi_manager_dfps_apply(master, slave, fps, cur_fps);
-		last_dfps_time = ktime_get();
 	}
+	if (!routed)
+		return -ENODEV;
+	cs = drm_atomic_get_crtc_state(state, routed);
+	if (IS_ERR(cs))
+		return PTR_ERR(cs);
+	if (!cs->active)
+		return -EAGAIN;
 
-	return fps;
+	guard(mutex)(&dfps_panel_lock);
+	target = dfps_find_mode(fps);
+	if (!target || !dfps_matches_panel(cs))
+		return -EINVAL;
+	*resync = drm_mode_equal(&cs->mode, target);
+	if (*resync)
+		return 0;
+
+	drm_mode_init(&mode, target);
+	drm_mode_set_name(&mode);
+	drm_mode_set_crtcinfo(&mode, 0);
+	return drm_atomic_set_mode_for_crtc(cs, &mode);
 }
 
 static ssize_t dfps_store(struct device *dev, struct device_attribute *attr,
@@ -833,60 +846,41 @@ static ssize_t dfps_store(struct device *dev, struct device_attribute *attr,
 	struct drm_device *drm_dev;
 	struct drm_atomic_state *state;
 	struct drm_modeset_acquire_ctx ctx;
-	struct drm_crtc *crtc;
-	struct msm_drm_private *priv;
-	u32 fps, old_fps;
+	bool resync = false;
+	u32 fps;
 	int ret;
 
 	ret = kstrtou32(buf, 10, &fps);
 	if (ret)
 		return ret;
 
-	if (!msm_dsi || !msm_dsi->dev)
+	if (!msm_dsi || !msm_dsi->dev || !IS_BONDED_DSI())
 		return -ENODEV;
 
 	drm_dev = msm_dsi->dev;
-	priv = drm_dev->dev_private;
-	if (!priv || !priv->kms)
-		return -ENODEV;
 
-	old_fps = msm_dsi_host_dfps_get_fps(msm_dsi->host);
-
-	priv->kms->pending_dfps_fps = fps;
-
-	dev_info(dev, "dfps_store: id=%d requested %u Hz (from %u)\n",
-		 msm_dsi->id, fps, old_fps);
-
-	/*
-	 * Nothing else in the system changes, so build a commit of our own and
-	 * let msm_atomic_commit_tail() apply the pending rate while it holds
-	 * the CRTC locks and is about to flush.
-	 */
+	/* Use the compositor's validation path and update the actual DRM mode. */
 	state = drm_atomic_state_alloc(drm_dev);
 	if (!state)
 		return -ENOMEM;
 
 	drm_modeset_acquire_init(&ctx, 0);
 	state->acquire_ctx = &ctx;
+	state->allow_modeset = false;
 retry:
 	ret = drm_modeset_lock_all_ctx(drm_dev, &ctx);
-	if (!ret) {
-		struct drm_crtc_state *crtc_state;
-
-		drm_for_each_crtc(crtc, drm_dev) {
-			crtc_state = drm_atomic_get_crtc_state(state, crtc);
-			if (IS_ERR(crtc_state)) {
-				ret = PTR_ERR(crtc_state);
-				break;
-			}
-		}
-	}
+	if (!ret)
+		ret = dfps_set_mode(state, msm_dsi->encoder, fps, &resync);
 	if (!ret)
 		ret = drm_atomic_commit(state);
 	if (ret == -EDEADLK) {
-		drm_modeset_backoff(&ctx);
-		goto retry;
+		drm_atomic_state_clear(state);
+		ret = drm_modeset_backoff(&ctx);
+		if (!ret)
+			goto retry;
 	}
+	if (!ret && resync)
+		ret = msm_dsi_manager_dfps_pen(drm_dev, fps);
 
 	drm_modeset_drop_locks(&ctx);
 	drm_modeset_acquire_fini(&ctx);
@@ -896,9 +890,16 @@ retry:
 }
 static DEVICE_ATTR_WO(dfps);
 
-static void dsi_mgr_dfps_sysfs_add(struct msm_dsi *msm_dsi)
+void msm_dsi_manager_dfps_sysfs(struct drm_device *dev, bool enable)
 {
-	if (device_create_file(&msm_dsi->pdev->dev, &dev_attr_dfps))
-		pr_warn("dsi%d: failed to create dfps sysfs entry\n",
-			msm_dsi->id);
+	struct msm_dsi *master = dsi_mgr_get_dsi(msm_dsim_glb.master_dsi_link_id);
+
+	if (!IS_BONDED_DSI() || !master || master->dev != dev)
+		return;
+
+	/* Drain outstanding writes before KMS releases the encoder and buffers. */
+	if (!enable)
+		device_remove_file(&master->pdev->dev, &dev_attr_dfps);
+	else if (device_create_file(&master->pdev->dev, &dev_attr_dfps))
+		drm_warn(dev, "dsi%d: failed to create dfps sysfs entry\n", master->id);
 }

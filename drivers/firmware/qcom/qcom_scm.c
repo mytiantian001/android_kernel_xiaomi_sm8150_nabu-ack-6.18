@@ -1107,6 +1107,9 @@ int qcom_scm_assign_mem(phys_addr_t mem_addr, size_t mem_sz,
 	destvm = ptr + ALIGN(mem_to_map_sz, SZ_64) + ALIGN(src_sz, SZ_64);
 	dest_phys = ptr_phys + ALIGN(mem_to_map_sz, SZ_64) + ALIGN(src_sz, SZ_64);
 	for (i = 0; i < dest_cnt; i++, destvm++, newvm++) {
+		if ((unsigned int)newvm->vmid >= BITS_PER_TYPE(next_vm))
+			return -EINVAL;
+
 		destvm->vmid = cpu_to_le32(newvm->vmid);
 		destvm->perm = cpu_to_le32(newvm->perm);
 		destvm->ctx = 0;

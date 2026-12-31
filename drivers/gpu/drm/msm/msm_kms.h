@@ -162,13 +162,6 @@ struct msm_kms {
 	struct kthread_worker *dump_worker;
 	struct kthread_work dump_work;
 
-	/*
-	 * Refresh-rate change requested from outside the DRM commit path.
-	 * It is applied inside msm_atomic_commit_tail() so the DSI timing and
-	 * the DPU interface timing land on the same frame boundary instead of
-	 * one frame apart (which the panel shows as a flash).
-	 */
-	u32 pending_dfps_fps;
 	struct mutex dump_mutex;
 
 	/*
@@ -255,13 +248,13 @@ static inline void msm_drm_kms_uninit(struct device *dev)
  * dfps: the DSI controller on its own only changes how the panel is clocked
  * out. The DPU INTF is what generates the vsync that paces the whole
  * pipeline, so the refresh rate only really changes when both sides move.
- * The DPU encoder installs this hook; the DSI dfps path calls it after
- * reprogramming its own timing.
+ * DSI stages its timing before the DPU programs the interface.
  */
-extern void (*msm_dfps_dpu_hook)(struct drm_encoder *enc, u32 fps);
+bool msm_dpu_dfps_ready(struct drm_encoder *enc);
+void msm_dpu_dfps_set(struct drm_encoder *enc, const struct drm_display_mode *mode);
 
 /* real-time scan line of the video interface, -1 when unavailable */
-extern int msm_dpu_dfps_line_count(void);
+int msm_dpu_dfps_line_count(struct drm_encoder *enc);
 
 /*
  * The nabu panel is a TDDI part: its touch controller is clocked off the
@@ -269,29 +262,24 @@ extern int msm_dpu_dfps_line_count(void);
  * firmware watchdog trips and touch stops scanning. The panel driver installs
  * this hook; the dfps path calls it after reprogramming the timing.
  */
-extern int (*msm_dfps_sync_pen_hook)(u32 fps);
+void msm_dsi_set_dfps_panel(const struct drm_display_mode *modes, unsigned int count,
+			    int (*sync_pen)(u32 fps));
 
-/* one trigger for several DCS commands, scheduled to the VFP start */
+/* One trigger for several DCS commands during vertical blanking. */
 struct mipi_dsi_host;
 struct mipi_dsi_msg;
 int msm_dsi_host_send_cmd_batch(struct mipi_dsi_host *host,
 				struct mipi_dsi_host *slave_host,
 				const struct mipi_dsi_msg *msgs, int count);
 
-/*
- * Direction hint for the panel's touch-rate notification: true while the
- * frame is shrinking (60 -> 120), where the DSI video-done boundary the
- * command path normally waits for never arrives and the 70 ms timeout makes
- * the switch visibly flash.
- */
-
-
-/* applied from msm_atomic_commit_tail() while the commit holds the locks */
-u32 msm_dsi_manager_dfps_commit_apply(struct drm_device *dev, u32 fps);
+void msm_dsi_manager_dfps_sysfs(struct drm_device *dev, bool enable);
+bool msm_dsi_manager_dfps_can_switch(const struct drm_crtc_state *old,
+				    const struct drm_crtc_state *new);
+int msm_dsi_manager_dfps_commit_apply(const struct drm_display_mode *mode);
 /* refresh rate the DSI controller is currently programmed for */
 u32 msm_dsi_host_dfps_get_fps(struct mipi_dsi_host *host);
-void msm_dsi_manager_dfps_latch(struct drm_device *dev, u32 fps);
-void msm_dsi_manager_dfps_pen(struct drm_device *dev, u32 fps);
+void msm_dsi_manager_dfps_latch(struct drm_device *dev, u32 fps, int pen_status);
+int msm_dsi_manager_dfps_pen(struct drm_device *dev, u32 fps);
 
 /*
  * Internal DSI message flag (not a DRM ABI): send the command without waiting

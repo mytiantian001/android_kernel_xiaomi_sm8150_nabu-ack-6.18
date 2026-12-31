@@ -184,20 +184,6 @@ static unsigned get_crtc_mask(struct drm_atomic_state *state)
 	return mask;
 }
 
-static bool msm_is_dfps_mode_change(const struct drm_display_mode *o,
-				    const struct drm_display_mode *n)
-{
-	u32 of, nf;
-	if (o->clock != n->clock || o->hdisplay != n->hdisplay ||
-	    o->hsync_start != n->hsync_start || o->hsync_end != n->hsync_end ||
-	    o->htotal != n->htotal || o->vdisplay != n->vdisplay ||
-	    o->vtotal == n->vtotal)
-		return false;
-	of = drm_mode_vrefresh(o);
-	nf = drm_mode_vrefresh(n);
-	return (of != nf) && (nf == 60 || nf == 120);
-}
-
 int msm_atomic_check(struct drm_device *dev, struct drm_atomic_state *state)
 {
 	struct msm_drm_private *priv = dev->dev_private;
@@ -224,39 +210,7 @@ int msm_atomic_check(struct drm_device *dev, struct drm_atomic_state *state)
 	if (ret)
 		return ret;
 
-	{
-		bool orig_allow = state->allow_modeset;
-		bool has_dfps = false;
-
-		for_each_oldnew_crtc_in_state(state, crtc, old_crtc_state, new_crtc_state, i) {
-			if (old_crtc_state->active && new_crtc_state->active &&
-			    msm_is_dfps_mode_change(&old_crtc_state->mode, &new_crtc_state->mode))
-				has_dfps = true;
-		}
-		if (has_dfps)
-			state->allow_modeset = true;
-
-		ret = drm_atomic_helper_check(dev, state);
-		state->allow_modeset = orig_allow;
-		if (ret)
-			return ret;
-
-		if (has_dfps) {
-			for_each_oldnew_crtc_in_state(state, crtc, old_crtc_state, new_crtc_state, i) {
-				if (old_crtc_state->active && new_crtc_state->active &&
-				    !new_crtc_state->active_changed &&
-				    !new_crtc_state->connectors_changed &&
-				    new_crtc_state->mode_changed &&
-				    msm_is_dfps_mode_change(&old_crtc_state->mode, &new_crtc_state->mode)) {
-					new_crtc_state->mode_changed = false;
-				}
-				if (!orig_allow && drm_atomic_crtc_needs_modeset(new_crtc_state))
-					return -EINVAL;
-			}
-		}
-	}
-
-	return 0;
+	return drm_atomic_helper_check(dev, state);
 }
 
 void msm_atomic_commit_tail(struct drm_atomic_state *state)
@@ -265,9 +219,13 @@ void msm_atomic_commit_tail(struct drm_atomic_state *state)
 	struct msm_drm_private *priv = dev->dev_private;
 	struct msm_kms *kms = priv->kms;
 	struct drm_crtc *async_crtc = NULL;
+	struct drm_crtc_state *old, *new;
+	struct drm_crtc *crtc;
 	unsigned crtc_mask = get_crtc_mask(state);
 	bool async = can_do_async(state, &async_crtc);
 	u32 applied_dfps_fps = 0;
+	int pen_status = 0;
+	int i, ret;
 
 	trace_msm_atomic_commit_tail_start(async, crtc_mask);
 
@@ -297,45 +255,23 @@ void msm_atomic_commit_tail(struct drm_atomic_state *state)
 	drm_atomic_helper_commit_modeset_disables(dev, state);
 	drm_atomic_helper_commit_planes(dev, state, 0);
 
-	/*
-	 * A refresh-rate change requested from outside the commit path (the
-	 * dfps sysfs knob) is applied here: the planes are programmed and we
-	 * are about to flush, so the DSI timing and the DPU interface timing
-	 * land on the same frame boundary instead of one frame apart.
-	 */
-	{
-		struct drm_crtc_state *old_cs, *new_cs;
-		struct drm_crtc *c;
-		int ci;
-		for_each_oldnew_crtc_in_state(state, c, old_cs, new_cs, ci) {
-			if (!drm_atomic_crtc_needs_modeset(new_cs) &&
-			    old_cs->active && new_cs->active &&
-			    msm_is_dfps_mode_change(&old_cs->mode, &new_cs->mode)) {
-				kms->pending_dfps_fps = drm_mode_vrefresh(&new_cs->mode);
-				drm_calc_timestamping_constants(c, &new_cs->adjusted_mode);
-				async = false;
-			}
+	/* Only this commit can consume its own validated porch change. */
+	for_each_oldnew_crtc_in_state(state, crtc, old, new, i) {
+		if (!IS_ENABLED(CONFIG_DRM_MSM_DSI) || old->mode.vtotal == new->mode.vtotal ||
+		    drm_atomic_crtc_needs_modeset(new) ||
+		    !msm_dsi_manager_dfps_can_switch(old, new))
+			continue;
+
+		async = false;
+		ret = msm_dsi_manager_dfps_commit_apply(&new->adjusted_mode);
+		if (ret) {
+			drm_err(dev, "failed to switch DSI timing: %d\n", ret);
+			continue;
 		}
-	}
-
-	if (kms->pending_dfps_fps) {
-		u32 fps = kms->pending_dfps_fps;
-
-		kms->pending_dfps_fps = 0;
-		applied_dfps_fps = msm_dsi_manager_dfps_commit_apply(dev, fps);
+		applied_dfps_fps = drm_mode_vrefresh(&new->adjusted_mode);
 	}
 
 	drm_atomic_helper_commit_modeset_enables(dev, state);
-
-	/*
-	 * The TDDI touch half is moved after the interface has actually
-	 * switched: this is the mainline equivalent of the vendor's
-	 * post-kickoff dsi_panel_sync_pen_fps().  Sending it earlier (from
-	 * dfps_store) queues the page-0x2A write against the new timing while
-	 * the controller is still scanning the old one, so the per-line DMA
-	 * schedule never matches and the write lands mid-scan -> white screen.
-	 */
-
 
 	if (async) {
 		struct msm_pending_timer *timer =
@@ -399,8 +335,8 @@ fallback:
 	 * running, otherwise it handles the first fast frame with the old
 	 * internal state and repeats it.
 	 */
-	if (applied_dfps_fps && msm_dfps_sync_pen_hook)
-		msm_dsi_manager_dfps_pen(dev, applied_dfps_fps);
+	if (IS_ENABLED(CONFIG_DRM_MSM_DSI) && applied_dfps_fps)
+		pen_status = msm_dsi_manager_dfps_pen(dev, applied_dfps_fps);
 	/*
 	 * Wait for flush to complete:
 	 */
@@ -421,9 +357,9 @@ fallback:
 	 * flush_commit() above; latching earlier re-introduced the one-frame
 	 * mismatch on 60 -> 120.
 	 */
-	if (applied_dfps_fps) {
+	if (IS_ENABLED(CONFIG_DRM_MSM_DSI) && applied_dfps_fps) {
 		msleep(2);
-		msm_dsi_manager_dfps_latch(dev, applied_dfps_fps);
+		msm_dsi_manager_dfps_latch(dev, applied_dfps_fps, pen_status);
 	}
 	kms->funcs->disable_commit(kms);
 

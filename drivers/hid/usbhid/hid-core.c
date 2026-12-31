@@ -291,10 +291,14 @@ static void hid_irq_in(struct urb *urb)
 			 * because most keyboards don't wake up when
 			 * a key is released
 			 */
-			if (hid_check_keys_pressed(hid))
-				set_bit(HID_KEYS_PRESSED, &usbhid->iofl);
-			else
-				clear_bit(HID_KEYS_PRESSED, &usbhid->iofl);
+			/* The input list can change after report dispatch. */
+			if (!down_trylock(&hid->driver_input_lock)) {
+				if (hid_check_keys_pressed(hid))
+					set_bit(HID_KEYS_PRESSED, &usbhid->iofl);
+				else
+					clear_bit(HID_KEYS_PRESSED, &usbhid->iofl);
+				up(&hid->driver_input_lock);
+			}
 		}
 		break;
 	case -EPIPE:		/* stall */
@@ -757,6 +761,7 @@ static void usbhid_close(struct hid_device *hid)
 	if (!(hid->quirks & HID_QUIRK_ALWAYS_POLL)) {
 		hid_cancel_delayed_stuff(usbhid);
 		usb_kill_urb(usbhid->urbin);
+		clear_bit(HID_KEYS_PRESSED, &usbhid->iofl);
 		usbhid->intf->needs_remote_wakeup = 0;
 	}
 

@@ -29,6 +29,8 @@ static DEFINE_MUTEX(bcm_voter_lock);
  * @ws_list: list containing bcms that have different wake/sleep votes
  * @voter_node: list of bcm voters
  * @tcs_wait: mask for which buckets require TCS completion
+ * @cache_votes: skip identical batches on Nabu's single BCM voter
+ * @refresh: rebuild low-power votes after a failed batch
  */
 struct bcm_voter {
 	struct device *dev;
@@ -38,6 +40,8 @@ struct bcm_voter {
 	struct list_head ws_list;
 	struct list_head voter_node;
 	u32 tcs_wait;
+	bool cache_votes;
+	bool refresh;
 };
 
 static int cmp_vcd(void *priv, const struct list_head *a, const struct list_head *b)
@@ -125,34 +129,32 @@ static void bcm_aggregate(struct qcom_icc_bcm *bcm)
 	}
 }
 
-static bool bcm_vote_changed(struct qcom_icc_bcm *bcm)
+static bool bcm_buckets_equal(struct qcom_icc_bcm *bcm, int a, int b)
 {
-	size_t bucket;
-
-	if (!bcm->committed)
-		return true;
-
-	/*
-	 * After a sleep/wake cycle the hardware holds the WAKE vote, so only
-	 * an AMC vote equal to it is known to still be in place.
-	 */
-	if (bcm->vote_x[QCOM_ICC_BUCKET_AMC] != bcm->vote_x[QCOM_ICC_BUCKET_WAKE] ||
-	    bcm->vote_y[QCOM_ICC_BUCKET_AMC] != bcm->vote_y[QCOM_ICC_BUCKET_WAKE])
-		return true;
-
-	for (bucket = 0; bucket < QCOM_ICC_NUM_BUCKETS; bucket++)
-		if (bcm->vote_x[bucket] != bcm->committed_x[bucket] ||
-		    bcm->vote_y[bucket] != bcm->committed_y[bucket])
-			return true;
-
-	return false;
+	return bcm->vote_x[a] == bcm->vote_x[b] && bcm->vote_y[a] == bcm->vote_y[b];
 }
 
-static void bcm_vote_save(struct qcom_icc_bcm *bcm)
+/* Only the voter updates the aggregate arrays, under voter->lock. */
+static bool bcm_update_votes(struct qcom_icc_bcm *bcm, bool cache_votes)
 {
-	memcpy(bcm->committed_x, bcm->vote_x, sizeof(bcm->committed_x));
-	memcpy(bcm->committed_y, bcm->vote_y, sizeof(bcm->committed_y));
-	bcm->committed = true;
+	u64 prev_x[QCOM_ICC_NUM_BUCKETS], prev_y[QCOM_ICC_NUM_BUCKETS];
+	bool cached = cache_votes && !bcm->dirty;
+
+	if (cached) {
+		memcpy(prev_x, bcm->vote_x, sizeof(prev_x));
+		memcpy(prev_y, bcm->vote_y, sizeof(prev_y));
+	}
+
+	if (bcm->enable_mask)
+		bcm_aggregate_mask(bcm);
+	else
+		bcm_aggregate(bcm);
+
+	/* After idle the hardware may hold the WAKE vote instead of AMC. */
+	return !cached ||
+		!bcm_buckets_equal(bcm, QCOM_ICC_BUCKET_AMC, QCOM_ICC_BUCKET_WAKE) ||
+		memcmp(prev_x, bcm->vote_x, sizeof(prev_x)) ||
+		memcmp(prev_y, bcm->vote_y, sizeof(prev_y));
 }
 
 static inline void tcs_cmd_gen(struct tcs_cmd *cmd, u64 vote_x, u64 vote_y,
@@ -310,25 +312,23 @@ int qcom_icc_bcm_voter_commit(struct bcm_voter *voter)
 	struct qcom_icc_bcm *bcm_tmp;
 	int commit_idx[MAX_VCD + 1];
 	struct tcs_cmd cmds[MAX_BCMS];
+	bool changed = false;
+	bool amc_failed = false;
 	int ret = 0;
 
 	if (!voter)
 		return 0;
 
 	mutex_lock(&voter->lock);
-	list_for_each_entry_safe(bcm, bcm_tmp, &voter->commit_list, list) {
-		if (bcm->enable_mask)
-			bcm_aggregate_mask(bcm);
-		else
-			bcm_aggregate(bcm);
+	list_for_each_entry(bcm, &voter->commit_list, list)
+		changed |= bcm_update_votes(bcm, voter->cache_votes);
 
-		/*
-		 * The hardware keeps the last vote, so a BCM whose votes did
-		 * not change needs no new command. cpufreq votes on every
-		 * frequency change, mostly with the same aggregate.
-		 */
-		if (!bcm_vote_changed(bcm))
-			list_del_init(&bcm->list);
+	/* Preserve VCD grouping whenever any member of the batch changed. */
+	if (!changed && (!voter->refresh || list_empty(&voter->commit_list))) {
+		list_for_each_entry(bcm, &voter->commit_list, list)
+			if (bcm_buckets_equal(bcm, QCOM_ICC_BUCKET_WAKE, QCOM_ICC_BUCKET_SLEEP))
+				list_del_init(&bcm->ws_list);
+		goto out;
 	}
 
 	/*
@@ -356,17 +356,20 @@ int qcom_icc_bcm_voter_commit(struct bcm_voter *voter)
 	if (!commit_idx[0])
 		goto out;
 
+	/* A wake immediately after the AMC IRQ must not replay an old vote. */
 	rpmh_invalidate(voter->dev);
+	voter->refresh = false;
 
 	ret = rpmh_write_batch(voter->dev, RPMH_ACTIVE_ONLY_STATE,
 			       cmds, commit_idx);
 	if (ret) {
 		pr_err("Error sending AMC RPMH requests (%d)\n", ret);
+		amc_failed = true;
 		goto out;
 	}
 
 	list_for_each_entry_safe(bcm, bcm_tmp, &voter->commit_list, list) {
-		bcm_vote_save(bcm);
+		bcm->dirty = false;
 		list_del_init(&bcm->list);
 	}
 
@@ -376,10 +379,7 @@ int qcom_icc_bcm_voter_commit(struct bcm_voter *voter)
 		 * requirements change as the execution environment transitions
 		 * between different power states.
 		 */
-		if (bcm->vote_x[QCOM_ICC_BUCKET_WAKE] !=
-		    bcm->vote_x[QCOM_ICC_BUCKET_SLEEP] ||
-		    bcm->vote_y[QCOM_ICC_BUCKET_WAKE] !=
-		    bcm->vote_y[QCOM_ICC_BUCKET_SLEEP])
+		if (!bcm_buckets_equal(bcm, QCOM_ICC_BUCKET_WAKE, QCOM_ICC_BUCKET_SLEEP))
 			list_add_tail(&bcm->list, &voter->commit_list);
 		else
 			list_del_init(&bcm->ws_list);
@@ -403,7 +403,10 @@ int qcom_icc_bcm_voter_commit(struct bcm_voter *voter)
 	ret = rpmh_write_batch(voter->dev, RPMH_SLEEP_STATE, cmds, commit_idx);
 	if (ret) {
 		pr_err("Error sending SLEEP RPMH requests (%d)\n", ret);
-		goto out_ws_err;
+		/* Do not leave a WAKE batch without its SLEEP counterpart. */
+		if (voter->cache_votes)
+			rpmh_invalidate(voter->dev);
+		goto out;
 	}
 
 	goto out;
@@ -413,8 +416,24 @@ out_ws_err:
 	list_for_each_entry(bcm, &voter->ws_list, ws_list)
 		bcm->committed = false;
 out:
-	list_for_each_entry_safe(bcm, bcm_tmp, &voter->commit_list, list)
+	if (ret && voter->cache_votes)
+		voter->refresh = true;
+	list_for_each_entry_safe(bcm, bcm_tmp, &voter->commit_list, list) {
+		if (ret && voter->cache_votes) {
+			bcm->dirty = true;
+			/* Allocation failure precedes any hardware submission. */
+			if (ret == -ENOMEM)
+				continue;
+			/*
+			 * A timed-out TCS may still own the address. Never
+			 * retry it on an unrelated request or queue unconfirmed
+			 * wake/sleep values. Its next explicit vote is dirty.
+			 */
+			if (amc_failed)
+				list_del_init(&bcm->ws_list);
+		}
 		list_del_init(&bcm->list);
+	}
 
 	mutex_unlock(&voter->lock);
 	return ret;
@@ -466,6 +485,7 @@ static int qcom_icc_bcm_voter_probe(struct platform_device *pdev)
 
 	voter->dev = &pdev->dev;
 	voter->np = np;
+	voter->cache_votes = of_machine_is_compatible("xiaomi,nabu");
 
 	if (of_property_read_u32(np, "qcom,tcs-wait", &voter->tcs_wait))
 		voter->tcs_wait = QCOM_ICC_TAG_ACTIVE_ONLY;

@@ -192,6 +192,7 @@ struct dpu_crtc {
  * @base: Base drm crtc state structure
  * @bw_control    : true if bw/clk controlled by core bw/clk properties
  * @bw_split_vote : true if bw controlled by llcc/dram bw properties
+ * @dfps_candidate: a porch change without another reason to modeset
  * @lm_bounds     : LM boundaries based on current mode full resolution, no ROI.
  *                  Origin top left of CRTC.
  * @property_state: Local storage for msm_prop properties
@@ -210,6 +211,7 @@ struct dpu_crtc_state {
 
 	bool bw_control;
 	bool bw_split_vote;
+	bool dfps_candidate;
 	struct drm_rect lm_bounds[CRTC_DUAL_MIXERS];
 
 	uint64_t input_fence_timeout_ns;
