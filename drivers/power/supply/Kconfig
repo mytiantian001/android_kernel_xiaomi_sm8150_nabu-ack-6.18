@@ -1110,13 +1110,24 @@ config MACSMC_POWER
 
 config CHARGER_IDTP9418
 	tristate "idtp9418 Wireless Power Charger driver"
-	depends on I2C
+	depends on I2C && GPIOLIB
 	select REGMAP_I2C
 	help
 	  Say Y here to enable the idtp9418 Wireless Power Charger driver.
 	  It enables the control and monitoring of the reverse wireless power
-	  charging in used in some Xiaomi tablet devices for recharging
+	  charging used in some Xiaomi tablet devices for recharging
 	  the stylus.
+
+config CHARGER_IDTP9418_KUNIT_TEST
+	tristate "KUnit tests for IDTP9418 pen reporting" if !KUNIT_ALL_TESTS
+	depends on KUNIT
+	default KUNIT_ALL_TESTS
+	help
+	  Test pen docking sessions, transmitter deadlines, suspend recovery,
+	  sample validity and charging thresholds without charger hardware.
+	  The tests exercise the same reporting logic as the driver.
+
+	  If unsure, say N.
 
 config BATTERY_QCOM_FG
 	tristate "Qualcomm PMIC fuel gauge driver"

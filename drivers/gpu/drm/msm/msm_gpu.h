@@ -170,6 +170,9 @@ struct msm_gpu_devfreq {
 
 	/** suspended: tracks if we're suspended */
 	bool suspended;
+
+	/** idle_delay_ms: Delay before switching to the idle frequency path. */
+	unsigned int idle_delay_ms;
 };
 
 struct msm_gpu {

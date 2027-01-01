@@ -44,6 +44,11 @@
 	qcom,board-id = <48 0>;
 
 	aliases {
+		/* Preserve the sysfs paths used for backlight and both chargers. */
+		i2c0 = &i2c0;
+		i2c1 = &i2c4;
+		i2c2 = &i2c7;
+		i2c3 = &i2c17;
 		serial0 = &uart2;
 		hsuart0 = &uart13;
 		wifi0 = &wifi;

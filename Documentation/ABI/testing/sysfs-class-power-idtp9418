@@ -1,0 +1,35 @@
+What:		/sys/class/power_supply/idtp9418/pen_charge
+Date:		January 2027
+Contact:	linux-pm@vger.kernel.org
+Description:
+		Read-only snapshot of the docked pen. One read returns four
+		space-separated decimal integers followed by a newline::
+
+		  1 <session> <charging> <raw_percent>
+
+		The first field is the format version. Session is zero when
+		detached. Otherwise it is the positive CLOCK_BOOTTIME timestamp
+		in nanoseconds of the detected attachment. It stays constant
+		across transmitter retries and stops until removal. It is local
+		to this boot and does not identify a pen or Bluetooth device.
+
+		Charging is 1 only with an active transmitter, a receiver
+		handshake and a successful current reading below both the
+		configured threshold and 85%. Raw_percent is then 0 through 84.
+
+		Charging is 0 in all other cases. Raw_percent is then -1,
+		except after a confirmed stop at a threshold of at least 85%.
+		That stop reports 85 even if the sample was higher. Removal,
+		ambiguous Hall edges or missing wake coverage invalidate the
+		reading. The standard capacity attribute keeps the unscaled
+		sample. A lower configured threshold cannot produce this stop
+		indication.
+
+		Examples::
+
+		  1 0 0 -1
+		  1 123456789 0 -1
+		  1 123456789 1 43
+		  1 123456789 0 85
+
+		Re-read on power supply change events. Events can coalesce.

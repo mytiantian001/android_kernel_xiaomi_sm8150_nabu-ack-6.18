@@ -1,6 +1,10 @@
 #ifndef __IDTP9148_H__
 #define __IDTP9148_H__
 
+#include <linux/ktime.h>
+#include <linux/minmax.h>
+#include <linux/types.h>
+
 #define IDT_DRIVER_NAME "idtp9418"
 #define IDT_I2C_ADDR 0x3b
 
@@ -211,11 +215,160 @@
 
 #define REVERSE_DPING_CHECK_DELAY_MS 1000
 #define REVERSE_CHG_CHECK_DELAY_MS 1000
-#define CHARGE_MONITOR_INTERVAL (2 * HZ)
+#define RECEIVER_SETTLE_MS 1500
+/* Preserve the original msecs_to_jiffies(2 * HZ) cadence on Nabu (HZ=250). */
+#define CHARGE_MONITOR_INTERVAL_MS 500
+/* Software fail-safes, independent of the two one-second handshake timers. */
+#define IDTP9418_SUPERVISION_MS 10000
+#define IDTP9418_MAX_DOCK_MS (2 * 60 * 60 * 1000)
 #define IDTP9418_STATE_ATTACHING 1
 #define IDTP9418_STATE_COMPLETE  2
 #define IDTP_KFIFO_SIZE 128
 #define LIMIT_SOC 85
 #define MAC_LEN 6
+
+enum idtp9418_tx_state {
+	IDTP9418_TX_OFF,
+	IDTP9418_TX_STARTING,
+	IDTP9418_TX_ON,
+	IDTP9418_TX_LIMIT,
+};
+
+struct idtp9418_charge {
+	u64 session;
+	enum idtp9418_tx_state tx;
+	int limit;
+	int soc;		/* Current confirmed sample, or -1 */
+	int control_soc;	/* Last TX control sample, never exported */
+	bool configured;
+	bool got_addr;
+	bool waiting_cfg;
+	ktime_t handshake;
+	ktime_t supervision;
+};
+
+static inline bool idtp9418_tx_active(const struct idtp9418_charge *c)
+{
+	return c->tx == IDTP9418_TX_STARTING || c->tx == IDTP9418_TX_ON;
+}
+
+static inline ktime_t idtp9418_dock_deadline(const struct idtp9418_charge *c)
+{
+	return ktime_add_ms(ns_to_ktime(c->session), IDTP9418_MAX_DOCK_MS);
+}
+
+static inline ktime_t idtp9418_deadline(const struct idtp9418_charge *c)
+{
+	return min3(c->handshake, c->supervision, idtp9418_dock_deadline(c));
+}
+
+static inline void idtp9418_forget_receiver(struct idtp9418_charge *c)
+{
+	c->configured = false;
+	c->got_addr = false;
+	c->soc = -1;
+}
+
+static inline void idtp9418_tx_off(struct idtp9418_charge *c)
+{
+	idtp9418_forget_receiver(c);
+	c->tx = IDTP9418_TX_OFF;
+}
+
+static inline void idtp9418_end_session(struct idtp9418_charge *c)
+{
+	c->session = 0;
+	idtp9418_tx_off(c);
+}
+
+static inline bool idtp9418_begin_attempt(struct idtp9418_charge *c, ktime_t now)
+{
+	/* Ignore duplicate Hall edges during TX and after a limit stop. */
+	if (c->tx != IDTP9418_TX_OFF || (c->session && now >= idtp9418_dock_deadline(c)))
+		return false;
+
+	idtp9418_forget_receiver(c);
+	if (!c->session)
+		c->session = now ?: 1;
+	c->tx = IDTP9418_TX_STARTING;
+	c->waiting_cfg = false;
+	c->handshake = KTIME_MAX;
+	c->supervision = ktime_add_ms(now, IDTP9418_SUPERVISION_MS);
+	return true;
+}
+
+static inline void idtp9418_handshake(struct idtp9418_charge *c, u32 events, ktime_t now)
+{
+	if (events & (INT_INIT_TX | INT_START_DPING))
+		idtp9418_forget_receiver(c);
+	if (events & INT_INIT_TX) {
+		/* A reset cannot inherit a completed negotiation or extend a ping. */
+		c->waiting_cfg = false;
+		c->handshake = min(c->handshake, ktime_add_ms(now, REVERSE_DPING_CHECK_DELAY_MS));
+	}
+	if (events & INT_START_DPING) {
+		c->waiting_cfg = true;
+		c->handshake = ktime_add_ms(now, REVERSE_CHG_CHECK_DELAY_MS);
+	}
+	if (events & INT_GET_CFG) {
+		c->configured = true;
+		if (c->waiting_cfg)
+			c->handshake = KTIME_MAX;
+	}
+	if (events & INT_GET_BLE_ADDR)
+		c->got_addr = true;
+}
+
+static inline bool idtp9418_can_resume(const struct idtp9418_charge *c, ktime_t now)
+{
+	/* Never restart a failed or completed attempt just because the AP woke. */
+	return c->tx == IDTP9418_TX_ON && now < idtp9418_deadline(c) &&
+	       c->handshake == KTIME_MAX && c->configured && c->got_addr &&
+	       c->soc >= 0 && c->soc < c->limit;
+}
+
+static inline void idtp9418_sample_soc(struct idtp9418_charge *c, int sample,
+				       bool settled)
+{
+	bool valid = sample >= 0 && sample <= 100;
+
+	if (c->tx != IDTP9418_TX_ON)
+		return;
+
+	/*
+	 * A failed/illegal read must invalidate the report immediately. Keep
+	 * the existing TX policy, including its previous control value after
+	 * a failed read. Only reporting requires fresh receiver evidence.
+	 */
+	if (valid || sample == 0xff)
+		c->control_soc = sample;
+	c->soc = settled && c->handshake == KTIME_MAX && c->configured &&
+		 c->got_addr && valid ? sample : -1;
+
+	if (c->control_soc >= c->limit) {
+		c->tx = c->soc >= c->limit && c->limit >= LIMIT_SOC ?
+			IDTP9418_TX_LIMIT : IDTP9418_TX_OFF;
+		c->configured = false;
+		c->got_addr = false;
+	}
+}
+
+static inline bool idtp9418_charging(const struct idtp9418_charge *c)
+{
+	return c->session && c->tx == IDTP9418_TX_ON && c->configured &&
+	       c->got_addr && c->soc >= 0 && c->soc < c->limit;
+}
+
+static inline bool idtp9418_pen_charging(const struct idtp9418_charge *c)
+{
+	return idtp9418_charging(c) && c->soc < LIMIT_SOC;
+}
+
+static inline int idtp9418_pen_percent(const struct idtp9418_charge *c)
+{
+	if (c->session && c->tx == IDTP9418_TX_LIMIT && c->soc >= LIMIT_SOC)
+		return LIMIT_SOC;
+	return idtp9418_pen_charging(c) ? c->soc : -1;
+}
 
 #endif

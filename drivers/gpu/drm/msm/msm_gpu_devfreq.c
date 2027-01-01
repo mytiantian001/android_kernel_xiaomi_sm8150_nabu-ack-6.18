@@ -10,6 +10,7 @@
 #include <linux/devfreq.h>
 #include <linux/devfreq_cooling.h>
 #include <linux/math64.h>
+#include <linux/of.h>
 #include <linux/units.h>
 
 /*
@@ -121,7 +122,6 @@ static int msm_devfreq_get_cur_freq(struct device *dev, unsigned long *freq)
 
 static struct devfreq_dev_profile msm_devfreq_profile = {
 	.timer = DEVFREQ_TIMER_DELAYED,
-	.polling_ms = 15,
 	.target = msm_devfreq_target,
 	.get_dev_status = msm_devfreq_get_dev_status,
 	.get_cur_freq = msm_devfreq_get_cur_freq,
@@ -140,6 +140,7 @@ void msm_devfreq_init(struct msm_gpu *gpu)
 {
 	struct msm_gpu_devfreq *df = &gpu->devfreq;
 	struct msm_drm_private *priv = gpu->dev->dev_private;
+	bool nabu = of_machine_is_compatible("xiaomi,nabu");
 	int ret;
 
 	/* We need target support to do devfreq */
@@ -147,13 +148,15 @@ void msm_devfreq_init(struct msm_gpu *gpu)
 		return;
 
 	/*
-	 * Setup default values for simple_ondemand governor tuning.  We
-	 * want to throttle up at 50% load for the double-buffer case,
-	 * where due to stalling waiting for vblank we could get stuck
-	 * at (for ex) 30fps at 50% utilization.
+	 * Normally ramp at 50% to account for double buffering and vblank
+	 * stalls. Nabu's 120 Hz panel leaves shorter rendering bursts. Keep
+	 * sampling across frame gaps before switching to the idle shadow
+	 * frequency. This does not pin an OPP or change runtime suspend.
 	 */
-	priv->gpu_devfreq_config.upthreshold = 30;
-	priv->gpu_devfreq_config.downdifferential = 10;
+	priv->gpu_devfreq_config.upthreshold = nabu ? 35 : 50;
+	priv->gpu_devfreq_config.downdifferential = nabu ? 15 : 10;
+	msm_devfreq_profile.polling_ms = nabu ? 15 : 50;
+	df->idle_delay_ms = nabu ? 50 : 1;
 
 	mutex_init(&df->lock);
 	df->suspended = true;
@@ -357,7 +360,6 @@ static void msm_devfreq_idle_work(struct kthread_work *work)
 	if (priv->gpu_clamp_to_idle)
 		msm_devfreq_target(&gpu->pdev->dev, &target_freq, 0);
 
-	df->idle_time = ktime_get();
 	df->idle_freq = idle_freq;
 
 	mutex_unlock(&df->devfreq->lock);
@@ -370,6 +372,8 @@ void msm_devfreq_idle(struct msm_gpu *gpu)
 	if (!has_devfreq(gpu))
 		return;
 
-	msm_hrtimer_queue_work(&df->idle_work, ms_to_ktime(1),
+	df->idle_time = ktime_get();
+
+	msm_hrtimer_queue_work(&df->idle_work, ms_to_ktime(df->idle_delay_ms),
 			       HRTIMER_MODE_REL);
 }

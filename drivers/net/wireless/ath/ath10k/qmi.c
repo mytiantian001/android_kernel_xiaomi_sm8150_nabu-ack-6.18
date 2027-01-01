@@ -29,6 +29,10 @@
 #define SMEM_IMAGE_VERSION_ENTRY_SIZE	128
 #define SMEM_IMAGE_VERSION_NAME_SIZE	75
 
+static char *bdf_variant;
+module_param(bdf_variant, charp, 0444);
+MODULE_PARM_DESC(bdf_variant, "SNOC board variant when not specified in DT");
+
 static int ath10k_qmi_map_msa_permission(struct ath10k_qmi *qmi,
 					 struct ath10k_msa_mem_info *mem_info)
 {
@@ -863,9 +867,13 @@ static int ath10k_qmi_fetch_board_file(struct ath10k_qmi *qmi)
 	ar->id.qmi_chip_id = qmi->chip_info.chip_id;
 	ar->hw_params.fw.dir = WCN3990_HW_1_0_FW_DIR;
 
+	/* One DT can cover multiple RF variants selected at module load.
+	 * Never let a truncated name select a different board.
+	 */
 	ret = ath10k_core_check_dt(ar);
-	if (ret)
-		ath10k_dbg(ar, ATH10K_DBG_QMI, "DT bdf variant name not set.\n");
+	if (ret == -ENODATA && bdf_variant &&
+	    strlen(bdf_variant) < sizeof(ar->id.bdf_ext))
+		strscpy(ar->id.bdf_ext, bdf_variant);
 
 	return ath10k_core_fetch_board_file(qmi->ar, ATH10K_BD_IE_BOARD);
 }

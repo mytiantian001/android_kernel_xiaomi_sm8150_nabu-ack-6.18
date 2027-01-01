@@ -9,6 +9,11 @@ title: IDT P9418 Wireless Power Charger
 maintainers:
   - Viola Guerrera <viooo@anche.no>
 
+description: |
+  Reverse wireless charging for a pen dock. All five GPIOs must support
+  non-sleeping access. The board describes physical levels with
+  GPIO_ACTIVE_HIGH; the interrupt and Hall inputs assert at low voltage.
+
 properties:
   compatible:
     const: idt,p9418
@@ -19,18 +24,15 @@ properties:
 
   idt,irq-gpios:
     maxItems: 1
-    description: |
-      GPIO used as the interrupt line from the chip to the host.
+    description: Falling-edge interrupt from the charger.
 
   idt,hall3-gpios:
     maxItems: 1
-    description: |
-      GPIO used to detect pen presence (active high).
+    description: First Hall input, low when docked.
 
   idt,hall4-gpios:
     maxItems: 1
-    description: |
-      GPIO used to detect pen presence (active low).
+    description: Second Hall input, low when docked.
 
   idt,reverse-enable-gpios:
     maxItems: 1
@@ -42,15 +44,23 @@ properties:
     description: |
       GPIO used to enable the boost converter for reverse charging.
 
-  '#address-cells':
-    const: 1
+  pinctrl-names:
+    minItems: 1
+    items:
+      - const: idt_active
+      - const: idt_suspend
 
-  '#size-cells':
-    const: 0
+  pinctrl-0: true
+  pinctrl-1: true
 
 required:
   - compatible
   - reg
+  - pinctrl-names
+  - pinctrl-0
+  - idt,irq-gpios
+  - idt,hall3-gpios
+  - idt,hall4-gpios
   - idt,reverse-enable-gpios
   - idt,reverse-boost-enable-gpios
 
@@ -60,13 +70,15 @@ examples:
   - |
     #include <dt-bindings/gpio/gpio.h>
 
-    i2c17: i2c@17 {
-        status = "okay";
+    i2c {
+        #address-cells = <1>;
+        #size-cells = <0>;
 
-        idtp9418: idtp9418@3b {
+        charger@3b {
             compatible = "idt,p9418";
             reg = <0x3b>;
-            status = "okay";
+            pinctrl-names = "idt_active";
+            pinctrl-0 = <&idt_active>;
             idt,irq-gpios = <&tlmm 95 GPIO_ACTIVE_HIGH>;
             idt,hall3-gpios = <&tlmm 101 GPIO_ACTIVE_HIGH>;
             idt,hall4-gpios = <&tlmm 134 GPIO_ACTIVE_HIGH>;
