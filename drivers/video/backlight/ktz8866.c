@@ -14,6 +14,7 @@
 #include <linux/regmap.h>
 
 #define DEFAULT_BRIGHTNESS 1500
+#define BOOT_SPLASH_MAX_BRIGHTNESS 960
 #define MAX_BRIGHTNESS 2047
 #define REG_MAX 0x15
 
@@ -230,11 +231,17 @@ static int ktz8866_probe(struct i2c_client *client)
 	props.max_brightness = MAX_BRIGHTNESS;
 	props.scale = BACKLIGHT_SCALE_LINEAR;
 	if (abl_on) {
+		unsigned int boot_brt = clamp(cur_brt, 1u, (unsigned int)BOOT_SPLASH_MAX_BRIGHTNESS);
+
 		ktz->led_on = true;
-		props.brightness = clamp(cur_brt, 1u, (unsigned int)MAX_BRIGHTNESS);
+		props.brightness = boot_brt;
 		props.power = BACKLIGHT_POWER_ON;
-		dev_info(&client->dev, "preserving ABL backlight (brightness=%u)\n",
-			 props.brightness);
+		if (boot_brt != cur_brt) {
+			ktz8866_write(ktz, BL_BRT_LSB, boot_brt & 0x7);
+			ktz8866_write(ktz, BL_BRT_MSB, (boot_brt >> 3) & 0xFF);
+		}
+		dev_info(&client->dev, "preserving ABL backlight (abl=%u -> boot=%u)\n",
+			 cur_brt, props.brightness);
 	} else {
 		props.brightness = DEFAULT_BRIGHTNESS;
 		props.power = BACKLIGHT_POWER_OFF;
