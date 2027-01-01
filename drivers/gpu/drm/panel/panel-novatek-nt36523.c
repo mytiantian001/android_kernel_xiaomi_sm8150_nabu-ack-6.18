@@ -9,6 +9,7 @@
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_graph.h>
 #include <linux/regulator/consumer.h>
@@ -20,8 +21,8 @@
 #include <drm/drm_crtc.h>
 #include <drm/drm_mipi_dsi.h>
 #include <drm/drm_modes.h>
-#include <drm/drm_panel.h>
 #include <drm/drm_notifier.h>
+#include <drm/drm_panel.h>
 
 #include "../msm/msm_kms.h"
 
@@ -36,19 +37,21 @@ struct panel_info {
 	struct gpio_desc *reset_gpio;
 	struct backlight_device *backlight;
 	struct regulator *vddio;
-	bool gesture_kept_on;
 	struct delayed_work dimming_work;
+	struct nabu_panel wake_panel;
+	/* Serialize shutdown with panel power and touch notifications. */
+	struct mutex lifecycle_lock;
 	bool pen_pending;
+	bool sync_failed;
+	bool gesture_pending;
+	u32 sleep_errors[2];
+	bool retained;
+	bool vddio_held;
+	bool vddio_fault;
+	bool touch_active;
+	bool display_on;
+	bool shutting_down;
 };
-
-static bool nabu_panel_gesture_wakeup;
-
-void nabu_panel_set_gesture_wakeup(bool en);
-void nabu_panel_set_gesture_wakeup(bool en)
-{
-	WRITE_ONCE(nabu_panel_gesture_wakeup, en);
-}
-EXPORT_SYMBOL_GPL(nabu_panel_set_gesture_wakeup);
 
 struct panel_desc {
 	unsigned int width_mm;
@@ -131,28 +134,12 @@ static int nabu_sync_pen_fps(u32 fps)
 	ret = msm_dsi_host_send_cmd_batch(dsi->host,
 					  pinfo->dsi[1] ? pinfo->dsi[1]->host : NULL,
 					  msgs, 3);
+	pinfo->sync_failed = ret != 0;
 
 	dev_dbg(&dsi->dev, "sync-pen %u Hz -> %d\n", fps, ret);
 
 	return ret;
 }
-
-void nabu_panel_resync_pen(void);
-void nabu_panel_resync_pen(void)
-{
-	struct panel_info *pinfo = nabu_sync_panel;
-	u32 fps;
-
-	if (!pinfo || !pinfo->dsi[0] || !pinfo->dsi[0]->host)
-		return;
-
-	fps = msm_dsi_host_dfps_get_fps(pinfo->dsi[0]->host);
-	if (fps != 120 && fps != 60)
-		fps = 120;
-
-	nabu_sync_pen_fps(fps);
-}
-EXPORT_SYMBOL_GPL(nabu_panel_resync_pen);
 
 /*
  * Re-apply the touch sync period without going through the VFP scheduler.
@@ -850,6 +837,7 @@ static int nabu_csot_init_sequence(struct panel_info *pinfo)
 	 */
 	fps = msm_dsi_host_dfps_get_fps(dsi0->host);
 	pinfo->pen_pending = nabu_sync_pen_direct(pinfo, fps) != 0;
+	pinfo->sync_failed = pinfo->pen_pending;
 
 	return 0;
 }
@@ -1416,22 +1404,93 @@ static void nt36523_reset(struct panel_info *pinfo)
 	usleep_range(12000, 13000);
 }
 
+static void nt36523_power_off(struct panel_info *pinfo)
+{
+	int ret;
+
+	lockdep_assert_held(&pinfo->lifecycle_lock);
+	if (!pinfo->vddio_held)
+		return;
+	gpiod_set_value_cansleep(pinfo->reset_gpio, 1);
+	ret = regulator_disable(pinfo->vddio);
+	if (ret == -ENOMEM && regulator_has_enable_vote(pinfo->vddio)) {
+		usleep_range(1000, 2000);
+		ret = regulator_disable(pinfo->vddio);
+	}
+	pinfo->vddio_held = ret && regulator_has_enable_vote(pinfo->vddio);
+	pinfo->vddio_fault = ret != 0;
+	if (ret) {
+		/* A supply error may occur after the consumer vote was dropped. */
+		dev_err(pinfo->panel.dev, "failed to disable VDDIO: %d\n", ret);
+	}
+}
+
+static void nabu_disarm(struct panel_info *pinfo)
+{
+	lockdep_assert_held(&pinfo->lifecycle_lock);
+	nabu_drm_touch(NABU_TOUCH_DISARM);
+	pinfo->gesture_pending = false;
+	pinfo->retained = false;
+}
+
+static void nabu_panel_notify(struct nabu_panel *panel, enum nabu_panel_event event)
+{
+	struct panel_info *pinfo = container_of(panel, struct panel_info, wake_panel);
+
+	guard(mutex)(&pinfo->lifecycle_lock);
+	if (event == NABU_PANEL_SLEEP_DONE) {
+		if (!pinfo->retained || !pinfo->gesture_pending)
+			return;
+		if (!pinfo->shutting_down && msm_dsi_panel_powerdown() &&
+		    pinfo->sleep_errors[0] == msm_dsi_host_error_seq(pinfo->dsi[0]->host) &&
+		    pinfo->sleep_errors[1] == msm_dsi_host_error_seq(pinfo->dsi[1]->host) &&
+		    gpiod_get_value_cansleep(pinfo->reset_gpio) == 0 &&
+		    nabu_drm_touch(NABU_TOUCH_ARM)) {
+			pinfo->gesture_pending = false;
+			dev_dbg(pinfo->panel.dev, "gesture wake armed\n");
+			return;
+		}
+		dev_warn_ratelimited(pinfo->panel.dev, "gesture entry cancelled\n");
+	} else if (event == NABU_PANEL_RECHECK) {
+		/* A new interval may now own the panel. Arm rechecks pending policy. */
+		if (!pinfo->retained || pinfo->gesture_pending || nabu_drm_touch(NABU_TOUCH_CHECK))
+			return;
+	} else if (!pinfo->retained && !pinfo->gesture_pending) {
+		return;
+	}
+	if (pinfo->retained) {
+		nabu_disarm(pinfo);
+		nt36523_power_off(pinfo);
+	} else {
+		nabu_disarm(pinfo);
+	}
+}
+
 static int nt36523_prepare(struct drm_panel *panel)
 {
 	struct panel_info *pinfo = to_panel_info(panel);
 	int ret;
 
-	if (!pinfo->gesture_kept_on) {
+	guard(mutex)(&pinfo->lifecycle_lock);
+	if (pinfo->shutting_down)
+		return -ESHUTDOWN;
+
+	if (pinfo->retained) {
+		if (msm_dsi_panel_restoring()) {
+			nabu_drm_touch(NABU_TOUCH_RESTORE);
+			pinfo->retained = false;
+		} else {
+			nabu_disarm(pinfo);
+		}
+	}
+	/* Both retention and a refused disable leave us with one vote. */
+	if (!pinfo->vddio_held) {
 		ret = regulator_enable(pinfo->vddio);
 		if (ret) {
 			dev_err(panel->dev, "failed to enable vddio regulator: %d\n", ret);
 			return ret;
 		}
-		/* Nabu uses one panel node for both CSOT and Tianma K82 units. */
-		if (pinfo->desc == &nabu_csot_desc)
-			usleep_range(20000, 21000);
-	} else {
-		pinfo->gesture_kept_on = false;
+		pinfo->vddio_held = true;
 	}
 
 	/* Nabu uses one panel node for both CSOT and Tianma K82 units. */
@@ -1442,11 +1501,13 @@ static int nt36523_prepare(struct drm_panel *panel)
 
 	ret = pinfo->desc->init_sequence(pinfo);
 	if (ret < 0) {
-		regulator_disable(pinfo->vddio);
+		nt36523_power_off(pinfo);
 		dev_err(panel->dev, "failed to initialize panel: %d\n", ret);
 		return ret;
 	}
 
+	/* Nabu's init sequence already sent display-on on both links. */
+	pinfo->display_on = pinfo->desc == &nabu_csot_desc;
 	return 0;
 }
 
@@ -1502,40 +1563,83 @@ static void nabu_dimming_work(struct work_struct *work)
 		dev_warn(&dsi->dev, "failed to enable dimming: %d\n", ret);
 }
 
+/*
+ * prepare_prev_first makes DSI post_disable run AFTER panel reset. Notify
+ * here instead, while the touch MCU still has power and display timing.
+ * Activation only queues work; powerdown synchronously drains touch SPI.
+ */
+static void nabu_touch_notify(struct panel_info *pinfo, bool active)
+{
+	enum drm_notifier_data blank;
+
+	if (pinfo->desc != &nabu_csot_desc || pinfo->touch_active == active)
+		return;
+	pinfo->touch_active = active;
+	if (!active && !pinfo->shutting_down && !pinfo->vddio_fault &&
+	    !pinfo->pen_pending && !pinfo->sync_failed && msm_dsi_panel_powerdown()) {
+		pinfo->gesture_pending = nabu_drm_touch(NABU_TOUCH_QUIESCE);
+		return;
+	}
+	blank = active ? MI_DRM_BLANK_UNBLANK : MI_DRM_BLANK_POWERDOWN;
+	mi_drm_notifier_call_chain(active ? MI_DRM_EVENT_BLANK : MI_DRM_EARLY_EVENT_BLANK,
+				   &blank);
+}
+
 static int nt36523_enable(struct drm_panel *panel)
 {
 	struct panel_info *pinfo = to_panel_info(panel);
 
+	guard(mutex)(&pinfo->lifecycle_lock);
 	/* CSOT requires 120 ms after display-on before enabling BLDIM. */
 	if (pinfo->desc == &nabu_csot_desc) {
-		if (!panel->prepared)
+		if (!panel->prepared || pinfo->shutting_down)
 			return -EIO;
 		nabu_sync_panel = pinfo;
 		if (!pinfo->pen_pending)
 			nabu_enable_dfps(pinfo);
 		mod_delayed_work(system_freezable_wq, &pinfo->dimming_work,
 				 msecs_to_jiffies(120));
+		nabu_touch_notify(pinfo, true);
 	}
 
 	return 0;
 }
 
-static int nt36523_disable(struct drm_panel *panel)
+/*
+ * Ordinary synchronized DCS writes wait only on the trigger controller.
+ * The batch path uses each host's own buffer and waits for both DMAs.
+ */
+static int nabu_sleep_command(struct panel_info *pinfo, u8 cmd)
 {
-	struct panel_info *pinfo = to_panel_info(panel);
-	int i;
+	struct mipi_dsi_msg msg = {
+		.channel = pinfo->dsi[0]->channel,
+		.type = MIPI_DSI_DCS_SHORT_WRITE,
+		.flags = MIPI_DSI_MSG_USE_LPM,
+		.tx_buf = &cmd,
+		.tx_len = 1,
+	};
 
-	enum drm_notifier_data notifier_data = MI_DRM_BLANK_POWERDOWN;
+	return msm_dsi_host_send_cmd_batch(pinfo->dsi[0]->host, pinfo->dsi[1]->host,
+					   &msg, 1);
+}
 
-	cancel_delayed_work_sync(&pinfo->dimming_work);
-	nabu_disable_dfps(pinfo);
+static void nt36523_sleep(struct panel_info *pinfo)
+{
+	int i, off, sleep;
 
-	/*
-	 * Notify touch driver synchronously before Display Off / Sleep In so
-	 * NT36523 TDDI accepts wakeup gesture mode (0x13) while still active.
-	 */
-	if (system_state == SYSTEM_RUNNING)
-		mi_drm_notifier_call_chain(MI_DRM_EARLY_EVENT_BLANK, &notifier_data);
+	if (pinfo->gesture_pending) {
+		for (i = 0; i < 2; i++)
+			pinfo->sleep_errors[i] = msm_dsi_host_error_seq(pinfo->dsi[i]->host);
+		off = nabu_sleep_command(pinfo, MIPI_DCS_SET_DISPLAY_OFF);
+		sleep = nabu_sleep_command(pinfo, MIPI_DCS_ENTER_SLEEP_MODE);
+		if (off || sleep) {
+			dev_warn(pinfo->panel.dev, "dual DSI sleep failed: %d/%d\n", off, sleep);
+			nabu_disarm(pinfo);
+		}
+		/* Keep the full sleep interval before the late gesture command. */
+		usleep_range(70000, 71000);
+		goto done;
+	}
 
 	for (i = 0; i < DSI_NUM_MIN + pinfo->desc->is_dual_dsi; i++) {
 		struct mipi_dsi_multi_context dsi_ctx = { .dsi = pinfo->dsi[i]};
@@ -1549,7 +1653,21 @@ static int nt36523_disable(struct drm_panel *panel)
 		mipi_dsi_dcs_enter_sleep_mode_multi(&dsi_ctx);
 	}
 
+	/* Also covers the controller's 50 ms sleep-to-reset interval. */
 	msleep(70);
+done:
+	pinfo->display_on = false;
+}
+
+static int nt36523_disable(struct drm_panel *panel)
+{
+	struct panel_info *pinfo = to_panel_info(panel);
+
+	guard(mutex)(&pinfo->lifecycle_lock);
+	cancel_delayed_work_sync(&pinfo->dimming_work);
+	nabu_disable_dfps(pinfo);
+	nabu_touch_notify(pinfo, false);
+	nt36523_sleep(pinfo);
 
 	return 0;
 }
@@ -1558,15 +1676,23 @@ static int nt36523_unprepare(struct drm_panel *panel)
 {
 	struct panel_info *pinfo = to_panel_info(panel);
 
+	guard(mutex)(&pinfo->lifecycle_lock);
 	cancel_delayed_work_sync(&pinfo->dimming_work);
 	nabu_disable_dfps(pinfo);
-
-	if (READ_ONCE(nabu_panel_gesture_wakeup)) {
-		pinfo->gesture_kept_on = true;
-		return 0;
+	nabu_touch_notify(pinfo, false);
+	/* Shutdown between prepare and enable makes DRM skip disable. */
+	if (pinfo->display_on)
+		nt36523_sleep(pinfo);
+	if (pinfo->gesture_pending) {
+		/* Keep reset and the existing vote until both host IRQs have stopped. */
+		if (!pinfo->shutting_down && msm_dsi_panel_powerdown()) {
+			pinfo->retained = true;
+			return 0;
+		}
+		dev_warn_ratelimited(panel->dev, "display stop rejected gesture wake\n");
+		nabu_disarm(pinfo);
 	}
-	gpiod_set_value_cansleep(pinfo->reset_gpio, 1);
-	regulator_disable(pinfo->vddio);
+	nt36523_power_off(pinfo);
 
 	return 0;
 }
@@ -1575,8 +1701,21 @@ static void nt36523_shutdown(struct mipi_dsi_device *dsi)
 {
 	struct panel_info *pinfo = mipi_dsi_get_drvdata(dsi);
 
-	disable_delayed_work_sync(&pinfo->dimming_work);
-	nabu_disable_dfps(pinfo);
+	scoped_guard(mutex, &pinfo->lifecycle_lock) {
+		pinfo->shutting_down = pinfo->desc == &nabu_csot_desc;
+		disable_delayed_work_sync(&pinfo->dimming_work);
+		nabu_disable_dfps(pinfo);
+		nabu_touch_notify(pinfo, false);
+		if (pinfo->retained) {
+			nabu_disarm(pinfo);
+			nt36523_power_off(pinfo);
+		} else if (pinfo->gesture_pending) {
+			nabu_disarm(pinfo);
+		}
+		if (pinfo->vddio_fault && !pinfo->panel.prepared)
+			nt36523_power_off(pinfo);
+	}
+	nabu_drm_unregister_panel(&pinfo->wake_panel);
 }
 
 static void nt36523_remove(struct mipi_dsi_device *dsi)
@@ -1584,6 +1723,10 @@ static void nt36523_remove(struct mipi_dsi_device *dsi)
 	struct panel_info *pinfo = mipi_dsi_get_drvdata(dsi);
 
 	nt36523_shutdown(dsi);
+	if (pinfo->panel.enabled)
+		drm_panel_disable(&pinfo->panel);
+	if (pinfo->panel.prepared)
+		drm_panel_unprepare(&pinfo->panel);
 	drm_panel_remove(&pinfo->panel);
 }
 
@@ -1704,6 +1847,7 @@ static int nt36523_probe(struct mipi_dsi_device *dsi)
 		return PTR_ERR(pinfo);
 
 	INIT_DELAYED_WORK(&pinfo->dimming_work, nabu_dimming_work);
+	mutex_init(&pinfo->lifecycle_lock);
 
 	pinfo->vddio = devm_regulator_get(dev, "vddio");
 	if (IS_ERR(pinfo->vddio))
@@ -1761,6 +1905,12 @@ static int nt36523_probe(struct mipi_dsi_device *dsi)
 			return dev_err_probe(dev, ret, "Failed to get backlight\n");
 	}
 
+	if (pinfo->desc == &nabu_csot_desc) {
+		pinfo->wake_panel.notify = nabu_panel_notify;
+		ret = nabu_drm_register_panel(&pinfo->wake_panel);
+		if (ret)
+			return ret;
+	}
 	drm_panel_add(&pinfo->panel);
 
 	for (i = 0; i < DSI_NUM_MIN + pinfo->desc->is_dual_dsi; i++) {

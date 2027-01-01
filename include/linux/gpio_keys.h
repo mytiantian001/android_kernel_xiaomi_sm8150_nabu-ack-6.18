@@ -64,5 +64,6 @@ struct gpio_keys_platform_data {
 
 int gpio_keys_lid_notifier_register(struct notifier_block *nb);
 int gpio_keys_lid_notifier_unregister(struct notifier_block *nb);
+bool gpio_keys_lid_is_open(void);
 
 #endif

@@ -7,6 +7,7 @@
 #include <linux/delay.h>
 
 #include <drm/drm_atomic_uapi.h>
+#include <drm/drm_notifier.h>
 #include <drm/drm_vblank.h>
 #include <drm/drm_vblank_work.h>
 
@@ -202,6 +203,27 @@ int msm_atomic_check(struct drm_device *dev, struct drm_atomic_state *state)
 	return drm_atomic_helper_check(dev, state);
 }
 
+/*
+ * Panel callbacks are synchronous but carry no atomic state. Only the
+ * committing task may consume this indication. The active CRTC's commit
+ * lock serializes disables of the single bonded encoder.
+ */
+static struct task_struct *dsi_powerdown_task;
+static struct msm_kms *dsi_powerdown_kms;
+
+bool msm_dsi_panel_powerdown(void)
+{
+	return READ_ONCE(dsi_powerdown_task) == current &&
+	       !READ_ONCE(dsi_powerdown_kms->shutting_down);
+}
+EXPORT_SYMBOL_GPL(msm_dsi_panel_powerdown);
+
+void msm_dsi_panel_powerdown_failed(void)
+{
+	if (READ_ONCE(dsi_powerdown_task) == current)
+		WRITE_ONCE(dsi_powerdown_task, NULL);
+}
+
 void msm_atomic_commit_tail(struct drm_atomic_state *state)
 {
 	struct drm_device *dev = state->dev;
@@ -212,6 +234,7 @@ void msm_atomic_commit_tail(struct drm_atomic_state *state)
 	struct drm_crtc *crtc;
 	unsigned crtc_mask = get_crtc_mask(state);
 	bool async = can_do_async(state, &async_crtc);
+	bool powerdown;
 	u32 applied_dfps_fps = 0;
 	int pen_status = 0;
 	int i, ret;
@@ -241,7 +264,19 @@ void msm_atomic_commit_tail(struct drm_atomic_state *state)
 	/*
 	 * Push atomic updates down to hardware:
 	 */
+	powerdown = IS_ENABLED(CONFIG_DRM_MSM_DSI) && READ_ONCE(dev->registered) &&
+		    !READ_ONCE(kms->shutting_down) && msm_dsi_manager_blanking(state);
+	if (powerdown) {
+		dsi_powerdown_kms = kms;
+		WRITE_ONCE(dsi_powerdown_task, current);
+	}
 	drm_atomic_helper_commit_modeset_disables(dev, state);
+	if (powerdown) {
+		/* Both host IRQs and error workers have drained by this point. */
+		nabu_drm_panel_notify(NABU_PANEL_SLEEP_DONE);
+		WRITE_ONCE(dsi_powerdown_task, NULL);
+		dsi_powerdown_kms = NULL;
+	}
 	drm_atomic_helper_commit_planes(dev, state, 0);
 
 	/* Only this commit can consume its own validated porch change. */

@@ -3504,22 +3504,29 @@ int spi_controller_suspend(struct spi_controller *ctlr)
 			dev_err(&ctlr->dev, "queue stop failed\n");
 	}
 
-	__spi_mark_suspended(ctlr);
+	/* Only opt-in controllers guarantee rollback on a failed stop. */
+	if (!ret || !(ctlr->flags & SPI_CONTROLLER_CHECK_QUEUE_PM))
+		__spi_mark_suspended(ctlr);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(spi_controller_suspend);
 
 int spi_controller_resume(struct spi_controller *ctlr)
 {
+	bool checked = ctlr->flags & SPI_CONTROLLER_CHECK_QUEUE_PM;
 	int ret = 0;
 
-	__spi_mark_resumed(ctlr);
+	if (!checked)
+		__spi_mark_resumed(ctlr);
 
 	if (ctlr->queued) {
 		ret = spi_start_queue(ctlr);
 		if (ret)
 			dev_err(&ctlr->dev, "queue restart failed\n");
 	}
+	/* The synchronous fast path bypasses the queue's running check. */
+	if (checked && !ret)
+		__spi_mark_resumed(ctlr);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(spi_controller_resume);

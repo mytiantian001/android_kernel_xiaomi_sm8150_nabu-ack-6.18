@@ -22,17 +22,12 @@
 #include <linux/atomic.h>
 #include <linux/delay.h>
 #include <linux/input.h>
-#include <linux/of.h>
+#include <linux/kobject.h>
+#include <linux/mutex.h>
 #include <linux/spi/spi.h>
-#include <linux/uaccess.h>
+#include <linux/workqueue.h>
 
 #include "nt36xxx_mem_map.h"
-
-#define PINCTRL_STATE_ACTIVE "pmx_ts_active"
-#define PINCTRL_STATE_SUSPEND "pmx_ts_suspend"
-
-//---INT trigger mode---
-#define INT_TRIGGER_TYPE IRQ_TYPE_EDGE_RISING
 
 //---SPI driver info.---
 #define NVT_SPI_NAME "NVT-ts-spi"
@@ -66,74 +61,105 @@
 
 //---Firmware path---
 #define DEFAULT_BOOT_UPDATE_FIRMWARE_NAME "novatek/nt36523.bin"
+#define POINT_DATA_LEN	65
 
-enum nvt_ic_state {
-	NVT_IC_SUSPEND_IN,
-	NVT_IC_SUSPEND_OUT,
-	NVT_IC_RESUME_IN,
-	NVT_IC_RESUME_OUT,
-	NVT_IC_INIT,
+struct nvt_gesture {
+	/* Leaf lock: policy updates and final key delivery never wait on SPI. */
+	struct mutex policy_lock;
+	struct notifier_block preference;
+	struct notifier_block lid;
+	bool registered;
+	bool requested;
+	bool wakeup_failed;
+	bool lid_open;
+	bool suspending;
+	u64 generation;
+
+	/* The primary handler timestamps the edge before waking the IRQ thread. */
+	atomic64_t irq_time;
+	bool irq_seen;
+	bool armed;
+
+	/* Protected by the controller mutex. */
+	struct work_struct policy_work;
+	struct delayed_work report_work;
+	u64 interval;
+	u64 pending;
+	ktime_t first_edge;
+	ktime_t edge_time;
+	ktime_t last_key;
+	ktime_t hold_until;
+	ktime_t replay_until;
+	ktime_t window;
+	ktime_t budget_start;
+	unsigned int edges;
+	unsigned int budget_used;
+	unsigned int errors;
+	bool irq_wake;
 };
 
 struct nvt_ts_data {
 	struct spi_device *client;
 	struct input_dev *input_dev;
 	struct input_dev *pen_input_dev;
+	/* Serializes the controller, SPI buffers and reporting state. */
 	struct mutex lock;
-	struct mutex xbuf_lock;
 	struct kobject *tp_kobj;
-	struct pinctrl *ts_pinctrl;
-	struct pinctrl_state *pinctrl_state_active;
-	struct pinctrl_state *pinctrl_state_suspend;
+	struct kobj_attribute pen_attr;
+	struct kobj_attribute fw_mode_attr;
+	u8 fw_mode;
 	struct workqueue_struct *event_wq;
-	struct work_struct suspend_work;
-	struct work_struct resume_work;
-	struct work_struct wdt_recovery_work;
+	struct delayed_work resume_work;
+	struct delayed_work pen_work;
+	struct delayed_work release_work;
 #ifdef CONFIG_TOUCHSCREEN_XIAOMI_TOUCHFEATURE
 	struct workqueue_struct *set_touchfeature_wq;
 	struct work_struct set_touchfeature_work;
 	uint32_t gamemode_config[3][5];
 	int palm_sensor_switch;
 #endif
-	struct completion dev_pm_suspend_completion;
-#ifdef CONFIG_DRM
+	struct nvt_gesture gesture;
+#if IS_REACHABLE(CONFIG_DRM)
 	struct notifier_block drm_notif;
 #endif
+	/* Close the gate before waiting for an in-flight SPI transaction. */
 	atomic_t panel_awake;
+	bool dev_pm_suspend;
+	bool stopping;
 	const struct nvt_ts_mem_map *mmap;
 	const char *fw_name;
-	uint8_t fw_mode;
-	int ic_state;
-	int db_wakeup;
-	int gesture_command_delayed;
+	struct nvt_image *image;
+	u32 swrst_addr;
+	u32 fast_read_addr;
+	/* Firmware reached REK on the event page; IRQs may still be masked. */
+	bool awake;
 	bool irq_enabled;
 	bool pm_irq_disabled;
 	bool first_report;
+	bool init_failed;
+	bool lost_fingers;
+	bool lost_pen;
+	bool trace_recovery;
+	u8 init_retries;
+	u8 pen_retries;
+	u8 read_errors;
+	u8 watchdog_count;
+	u8 watchdog_reason;
+	u8 recovery_backoff;
+	unsigned long watchdog_deadline;
+	unsigned long next_recovery;
+	unsigned long finger_release_at;
+	unsigned long pen_release_at;
 	bool pen_support;
 	bool pen_input_dev_enable;
+	bool pen_applied;
 	bool wgp_stylus;
-	bool dev_pm_suspend;
-	bool irq_wake_enabled;
-	int8_t phys[32];
-	int8_t pen_phys[32];
-	uint8_t fw_ver;
-	uint8_t x_num;
-	uint8_t y_num;
 	uint8_t max_touch_num;
-	uint8_t carrier_system;
 	uint8_t hw_crc;
 	uint8_t *rbuf;
 	uint8_t *xbuf;
-	uint8_t x_gang_num;
-	uint8_t y_gang_num;
 	uint16_t abs_x_max;
 	uint16_t abs_y_max;
-	int32_t irq_gpio;
-	int32_t reset_gpio;
-	uint32_t irq_flags;
-	uint32_t reset_flags;
-	uint32_t spi_max_freq;
-	uint32_t int_trigger_type;
 };
 
 typedef enum {
@@ -149,7 +175,6 @@ typedef enum {
 #define EVENT_MAP_HANDSHAKING_or_SUB_CMD_BYTE 0x51
 #define EVENT_MAP_RESET_COMPLETE 0x60
 #define EVENT_MAP_FWINFO 0x78
-#define EVENT_MAP_PROJECTID 0x9A
 
 //---SPI READ/WRITE---
 #define SPI_WRITE_MASK(a) (a | 0x80)
@@ -159,29 +184,35 @@ typedef enum {
 #define NVT_TRANSFER_LEN (63 * 1024)
 #define NVT_READ_LEN (2 * 1024)
 
-//---extern structures---
-extern struct nvt_ts_data *ts;
-
-static inline bool nvt_should_abort_spi(struct nvt_ts_data *ts_data)
+static inline bool nvt_spi_blocked(struct nvt_ts_data *ts, bool off_cmd)
 {
-	return atomic_read(&ts_data->panel_awake) != 1 ||
-	       READ_ONCE(ts_data->dev_pm_suspend);
+	return (!off_cmd && atomic_read(&ts->panel_awake) != 1) ||
+	       READ_ONCE(ts->dev_pm_suspend) || READ_ONCE(ts->stopping);
 }
 
-//---extern functions---
-int32_t CTP_SPI_READ(struct spi_device *client, uint8_t *buf, uint16_t len);
-int32_t CTP_SPI_WRITE(struct spi_device *client, uint8_t *buf, uint16_t len);
-void nvt_bootloader_reset(void);
-void nvt_eng_reset(void);
-void nvt_boot_ready(void);
-void nvt_bld_crc_enable(void);
-void nvt_fw_crc_enable(void);
-void nvt_tx_auto_copy_mode(void);
-int32_t nvt_update_firmware(const char *firmware_name);
-int32_t nvt_check_fw_reset_state(RST_COMPLETE_STATE check_reset_state);
-int32_t nvt_get_fw_info(void);
-int32_t nvt_check_spi_dma_tx_info(void);
-int32_t nvt_set_page(uint32_t addr);
-int32_t nvt_write_addr(uint32_t addr, uint8_t data);
+static inline bool nvt_should_abort_spi(struct nvt_ts_data *ts)
+{
+	return nvt_spi_blocked(ts, false);
+}
+
+int nvt_read(struct nvt_ts_data *ts, u8 offset, u8 *data, size_t len);
+int nvt_write(struct nvt_ts_data *ts, u8 offset, const u8 *data, size_t len);
+int nvt_set_page(struct nvt_ts_data *ts, u32 addr);
+int nvt_load_image(struct nvt_ts_data *ts);
+int nvt_update_firmware(struct nvt_ts_data *ts, bool last_attempt);
+void nvt_irq_enable(struct nvt_ts_data *ts, bool enable);
+int nvt_transfer(struct nvt_ts_data *ts, size_t len, bool read, bool off_cmd);
+u8 nvt_point_checksum(const u8 *data);
+
+void nvt_gesture_init(struct nvt_ts_data *ts);
+void nvt_gesture_destroy(struct nvt_ts_data *ts);
+bool nvt_gesture_begin(struct nvt_ts_data *ts);
+bool nvt_gesture_arm(struct nvt_ts_data *ts);
+bool nvt_gesture_valid(struct nvt_ts_data *ts);
+void nvt_gesture_disarm(struct nvt_ts_data *ts);
+void nvt_gesture_irq(struct nvt_ts_data *ts, ktime_t edge);
+bool nvt_gesture_suspend(struct nvt_ts_data *ts);
+void nvt_gesture_resume(struct nvt_ts_data *ts);
+void nvt_gesture_restore(struct nvt_ts_data *ts);
 
 #endif /* _LINUX_NVT_TOUCH_H */

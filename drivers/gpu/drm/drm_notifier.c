@@ -96,3 +96,48 @@ int mi_drm_notifier_call_chain(unsigned long val, void *v)
 	return ret;
 }
 EXPORT_SYMBOL(mi_drm_notifier_call_chain);
+
+bool nabu_drm_touch(enum nabu_touch_event event)
+{
+	bool accepted = false;
+
+	guard(mutex)(&mi_drm_state_lock);
+	if (event == NABU_TOUCH_QUIESCE)
+		mi_drm_blank_state = MI_DRM_BLANK_POWERDOWN;
+	blocking_notifier_call_chain(&mi_drm_notifier_list, event, &accepted);
+	return accepted;
+}
+EXPORT_SYMBOL_GPL(nabu_drm_touch);
+
+/*
+ * Pin the panel through the entire callback. This lock nests outside
+ * panel lifecycle -> mi_drm_state_lock -> touch, never in reverse.
+ */
+static DEFINE_MUTEX(nabu_panel_lock);
+static struct nabu_panel *nabu_panel;
+
+int nabu_drm_register_panel(struct nabu_panel *panel)
+{
+	guard(mutex)(&nabu_panel_lock);
+	if (nabu_panel)
+		return -EBUSY;
+	nabu_panel = panel;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(nabu_drm_register_panel);
+
+void nabu_drm_unregister_panel(struct nabu_panel *panel)
+{
+	guard(mutex)(&nabu_panel_lock);
+	if (nabu_panel == panel)
+		nabu_panel = NULL;
+}
+EXPORT_SYMBOL_GPL(nabu_drm_unregister_panel);
+
+void nabu_drm_panel_notify(enum nabu_panel_event event)
+{
+	guard(mutex)(&nabu_panel_lock);
+	if (nabu_panel)
+		nabu_panel->notify(nabu_panel, event);
+}
+EXPORT_SYMBOL_GPL(nabu_drm_panel_notify);

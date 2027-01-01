@@ -313,7 +313,7 @@ static int xiaomi_keyboard_pm_suspend(struct device *dev)
 
 	mutex_lock(&mdata->lock);
 	if (device_may_wakeup(dev) && mdata->powered_on && mdata->irq > 0 &&
-	    !mdata->irq_wake_enabled) {
+	    !mdata->irq_wake_enabled && !READ_ONCE(mdata->lid_is_closed)) {
 		if (enable_irq_wake(mdata->irq)) {
 			MI_KB_ERR("enable irq wake failed\n");
 		} else {
@@ -349,7 +349,7 @@ static void xiaomi_keyboard_pm_complete(struct device *dev)
 	mutex_lock(&mdata->lock);
 	mdata->dev_pm_suspended = false;
 	powered = mdata->powered_on;
-	need_work = (mdata->user_enabled && !mdata->lid_is_closed) != powered;
+	need_work = (mdata->user_enabled && !READ_ONCE(mdata->lid_is_closed)) != powered;
 	mutex_unlock(&mdata->lock);
 
 	if (need_work)
@@ -384,7 +384,7 @@ static void keyboard_pinctrl_apply_locked(bool active)
  */
 static void keyboard_apply_state_locked(void)
 {
-	bool on = mdata->user_enabled && !mdata->lid_is_closed;
+	bool on = mdata->user_enabled && !READ_ONCE(mdata->lid_is_closed);
 	int ret;
 
 	if (mdata->dev_pm_suspended)
@@ -436,22 +436,18 @@ static int xiaomi_keyboard_lid_notifier_callback(struct notifier_block *self,
 	struct xiaomi_keyboard_data *kbdata =
 		container_of(self, struct xiaomi_keyboard_data, lid_notif);
 	bool lid_is_closed;
-	bool changed = false;
 
 	if (code != SW_LID || !state)
 		return NOTIFY_DONE;
 
+	/*
+	 * The GPIO owner serializes samples, including initial replay. Never
+	 * wait for HID registration from an input open callback. Preserve the
+	 * last confirmed keyboard state if the lid sample is unavailable.
+	 */
 	lid_is_closed = *(int *)state;
-	mutex_lock(&kbdata->lock);
-	if (lid_is_closed != kbdata->lid_is_closed) {
-		kbdata->lid_is_closed = lid_is_closed;
-		changed = true;
-	}
-	mutex_unlock(&kbdata->lock);
-
-	if (changed) {
-		MI_KB_INFO("lid state: %s\n",
-			   lid_is_closed ? "closed" : "open");
+	if (lid_is_closed != READ_ONCE(kbdata->lid_is_closed)) {
+		WRITE_ONCE(kbdata->lid_is_closed, lid_is_closed);
 		schedule_work(&kbdata->state_work);
 	}
 

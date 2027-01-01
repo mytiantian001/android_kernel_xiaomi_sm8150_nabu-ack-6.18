@@ -154,6 +154,8 @@ struct msm_kms {
 
 	/* system suspend in progress: do not capture display snapshots */
 	bool suspended;
+	bool shutting_down;
+	bool pm_ready;
 
 	/* mapper-id used to request GEM buffer mapped for scanout: */
 	struct drm_gpuvm *vm;
@@ -273,6 +275,11 @@ int msm_dsi_host_send_cmd_batch(struct mipi_dsi_host *host,
 				const struct mipi_dsi_msg *msgs, int count);
 
 void msm_dsi_manager_dfps_sysfs(struct drm_device *dev, bool enable);
+bool msm_dsi_manager_blanking(struct drm_atomic_state *state);
+bool msm_dsi_panel_powerdown(void);
+void msm_dsi_panel_powerdown_failed(void);
+bool msm_dsi_panel_restoring(void);
+u32 msm_dsi_host_error_seq(struct mipi_dsi_host *host);
 bool msm_dsi_manager_dfps_can_switch(const struct drm_crtc_state *old,
 				    const struct drm_crtc_state *new);
 int msm_dsi_manager_dfps_commit_apply(const struct drm_display_mode *mode);

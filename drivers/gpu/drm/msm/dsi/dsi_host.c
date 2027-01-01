@@ -101,7 +101,7 @@ static int dsi_get_version(const void __iomem *base, u32 *major, u32 *minor)
 	}
 }
 
-#define DSI_ERR_STATE_ACK			0x0000
+#define DSI_ERR_STATE_ACK			0x0040
 #define DSI_ERR_STATE_TIMEOUT			0x0001
 #define DSI_ERR_STATE_DLN0_PHY			0x0002
 #define DSI_ERR_STATE_FIFO			0x0004
@@ -197,6 +197,7 @@ struct msm_dsi_host {
 	spinlock_t intr_lock; /* Protect interrupt ctrl register */
 
 	u32 err_work_state;
+	atomic_t error_seq;
 	struct work_struct err_work;
 	struct workqueue_struct *workqueue;
 
@@ -1790,6 +1791,16 @@ static bool dsi_dma_ready(struct msm_dsi_host *host)
 	return true;
 }
 
+u32 msm_dsi_host_error_seq(struct mipi_dsi_host *host)
+{
+	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+
+	synchronize_irq(msm_host->irq);
+	flush_work(&msm_host->err_work);
+	return atomic_read(&msm_host->error_seq);
+}
+EXPORT_SYMBOL_GPL(msm_dsi_host_error_seq);
+
 /* Queue one DMA packet per link, with only the last command flagged. */
 int msm_dsi_host_send_cmd_batch(struct mipi_dsi_host *host,
 				struct mipi_dsi_host *slave_host,
@@ -1798,6 +1809,7 @@ int msm_dsi_host_send_cmd_batch(struct mipi_dsi_host *host,
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 	struct msm_dsi_host *slave = slave_host ? to_msm_dsi_host(slave_host) : NULL;
 	u32 offset = 0, slave_offset = 0;
+	u32 errors, slave_errors = 0;
 	int i, len, ret, sret = 0;
 
 	if (!msgs || count <= 0 || slave == msm_host)
@@ -1815,6 +1827,10 @@ int msm_dsi_host_send_cmd_batch(struct mipi_dsi_host *host,
 
 	if (slave)
 		mutex_lock_nested(&slave->cmd_mutex, SINGLE_DEPTH_NESTING);
+
+	errors = atomic_read(&msm_host->error_seq);
+	if (slave)
+		slave_errors = atomic_read(&slave->error_seq);
 
 	/* DSI_DMA_SCHEDULE_CTRL does not release queued commands on Nabu. */
 	msm_host->dma_sched_line = 0;
@@ -1906,6 +1922,9 @@ int msm_dsi_host_send_cmd_batch(struct mipi_dsi_host *host,
 			timeout = wait_for_completion_timeout(&slave->dma_comp, timeout);
 		if (!timeout)
 			ret = -ETIMEDOUT;
+		else if (errors != atomic_read(&msm_host->error_seq) ||
+			 (slave && slave_errors != atomic_read(&slave->error_seq)))
+			ret = -EIO;
 	}
 
 out_restore:
@@ -1933,8 +1952,10 @@ static void dsi_err_worker(struct work_struct *work)
 {
 	struct msm_dsi_host *msm_host =
 		container_of(work, struct msm_dsi_host, err_work);
-	u32 status = msm_host->err_work_state;
+	u32 status;
 
+	guard(mutex)(&msm_host->cmd_mutex);
+	status = msm_host->err_work_state;
 	pr_err_ratelimited("%s: status=%x\n", __func__, status);
 	if (status & DSI_ERR_STATE_MDP_FIFO_UNDERFLOW)
 		dsi_sw_reset(msm_host);
@@ -2031,6 +2052,8 @@ static void dsi_clk_status(struct msm_dsi_host *msm_host)
 
 static void dsi_error(struct msm_dsi_host *msm_host)
 {
+	/* An error and CMD_DMA_DONE may be delivered in the same interrupt. */
+	atomic_inc(&msm_host->error_seq);
 	/* disable dsi error interrupt */
 	dsi_intr_ctrl(msm_host, DSI_IRQ_MASK_ERROR, 0);
 
@@ -2830,6 +2853,10 @@ void msm_dsi_host_disable_irq(struct mipi_dsi_host *host)
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 
 	disable_irq(msm_host->irq);
+	flush_work(&msm_host->err_work);
+	if (msm_dsi_panel_powerdown() && msm_host->power_on &&
+	    (dsi_read(msm_host, REG_DSI_INTR_CTRL) & DSI_IRQ_ERROR))
+		msm_dsi_panel_powerdown_failed();
 }
 
 int msm_dsi_host_enable(struct mipi_dsi_host *host)
@@ -2856,6 +2883,11 @@ int msm_dsi_host_disable(struct mipi_dsi_host *host)
 {
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 
+	guard(mutex)(&msm_host->cmd_mutex);
+	/* Sample latched command errors before the video reset can clear them. */
+	if (msm_dsi_panel_powerdown() && msm_host->power_on &&
+	    (dsi_read(msm_host, REG_DSI_FIFO_STATUS) & DSI_FIFO_STATUS_CMD_DMA_FIFO_UNDERFLOW))
+		msm_dsi_panel_powerdown_failed();
 	msm_host->enabled = false;
 	dsi_op_mode_config(msm_host,
 		!!(msm_host->mode_flags & MIPI_DSI_MODE_VIDEO), false);

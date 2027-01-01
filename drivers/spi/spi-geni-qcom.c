@@ -9,6 +9,7 @@
 #include <linux/io.h>
 #include <linux/log2.h>
 #include <linux/module.h>
+#include <linux/pinctrl/consumer.h>
 #include <linux/platform_device.h>
 #include <linux/pm_opp.h>
 #include <linux/pm_runtime.h>
@@ -88,7 +89,7 @@ struct spi_geni_master {
 	unsigned int cur_bits_per_word;
 	unsigned int tx_rem_bytes;
 	unsigned int rx_rem_bytes;
-	const struct spi_transfer *cur_xfer;
+	struct spi_transfer *cur_xfer;
 	struct completion cs_done;
 	struct completion cancel_done;
 	struct completion abort_done;
@@ -98,9 +99,16 @@ struct spi_geni_master {
 	spinlock_t lock;
 	int irq;
 	bool cs_flag;
+	bool cs_unknown;
+	bool cs_error;
 	bool abort_failed;
 	bool initialized;
 	bool gpi_mode;
+	bool needs_reinit;
+	bool irq_enabled;
+	bool resources_on;
+	bool power_fault;
+	u8 suspend_retries;
 	struct dma_chan *tx;
 	struct dma_chan *rx;
 	int cur_xfer_mode;
@@ -157,6 +165,11 @@ static void handle_se_timeout(struct spi_controller *spi,
 	const struct spi_transfer *xfer;
 
 	spin_lock_irq(&mas->lock);
+	/* DONE and the command cancellation decision must be serialized. */
+	if (msg && !mas->cur_xfer) {
+		spin_unlock_irq(&mas->lock);
+		return;
+	}
 	if (mas->cur_xfer_mode == GENI_SE_FIFO)
 		writel(0, se->base + SE_GENI_TX_WATERMARK_REG);
 
@@ -283,34 +296,28 @@ static bool spi_geni_is_abort_still_pending(struct spi_geni_master *mas)
 	return false;
 }
 
-static void spi_geni_set_cs(struct spi_device *slv, bool set_flag)
+static int spi_geni_drive_cs(struct spi_controller *spi, bool set_flag)
 {
-	struct spi_geni_master *mas = spi_controller_get_devdata(slv->controller);
-	struct spi_controller *spi = dev_get_drvdata(mas->dev);
+	struct spi_geni_master *mas = spi_controller_get_devdata(spi);
 	struct geni_se *se = &mas->se;
 	unsigned long time_left;
 
-	if (!(slv->mode & SPI_CS_HIGH))
-		set_flag = !set_flag;
-
-	if (set_flag == mas->cs_flag)
-		return;
-
-	pm_runtime_get_sync(mas->dev);
+	if (mas->power_fault || mas->needs_reinit)
+		return -EIO;
 
 	if (spi_geni_is_abort_still_pending(mas)) {
 		dev_err(mas->dev, "Can't set chip select\n");
-		goto exit;
+		return -EBUSY;
 	}
 
 	spin_lock_irq(&mas->lock);
 	if (mas->cur_xfer) {
 		dev_err(mas->dev, "Can't set CS when prev xfer running\n");
 		spin_unlock_irq(&mas->lock);
-		goto exit;
+		return -EBUSY;
 	}
 
-	mas->cs_flag = set_flag;
+	mas->cs_error = false;
 	/* set xfer_mode to FIFO to complete cs_done in isr */
 	mas->cur_xfer_mode = GENI_SE_FIFO;
 	geni_se_select_mode(se, mas->cur_xfer_mode);
@@ -326,10 +333,45 @@ static void spi_geni_set_cs(struct spi_device *slv, bool set_flag)
 	if (!time_left) {
 		dev_warn(mas->dev, "Timeout setting chip select\n");
 		handle_se_timeout(spi, NULL);
+		return -ETIMEDOUT;
 	}
+	if (READ_ONCE(mas->cs_error))
+		return -EIO;
 
-exit:
-	pm_runtime_put(mas->dev);
+	mas->cs_flag = set_flag;
+	mas->cs_unknown = false;
+	return 0;
+}
+
+static void spi_geni_set_cs(struct spi_device *slv, bool set_flag)
+{
+	struct spi_controller *spi = slv->controller;
+	struct spi_geni_master *mas = spi_controller_get_devdata(spi);
+	int ret;
+
+	if (!(slv->mode & SPI_CS_HIGH))
+		set_flag = !set_flag;
+	if (!mas->cs_unknown && set_flag == mas->cs_flag)
+		return;
+
+	ret = pm_runtime_resume_and_get(mas->dev);
+	if (ret >= 0) {
+		/* Re-establish an idle boundary after an uncertain deassert. */
+		if (mas->cs_unknown && set_flag)
+			ret = spi_geni_drive_cs(spi, false);
+		if (!ret)
+			ret = spi_geni_drive_cs(spi, set_flag);
+		pm_runtime_put(mas->dev);
+	}
+	if (ret) {
+		/* set_cs has no return value, including at the end of a message. */
+		mas->cs_unknown = true;
+		spi->last_cs_index_mask = 0;
+		/* A deassert timeout also rules out retrying a prior I/O error. */
+		if (spi->cur_msg && (spi->cur_msg->status == -EINPROGRESS ||
+				     (ret == -ETIMEDOUT && spi->cur_msg->status == -EIO)))
+			spi->cur_msg->status = ret;
+	}
 }
 
 static void spi_setup_word_len(struct spi_geni_master *mas, u16 mode,
@@ -387,8 +429,10 @@ static int geni_spi_set_clock_and_bw(struct spi_geni_master *mas,
 	/* Set BW quota for CPU as driver supports FIFO mode only. */
 	se->icc_paths[CPU_TO_GENI].avg_bw = Bps_to_icc(mas->cur_speed_hz);
 	ret = geni_icc_set_bw(se);
-	if (ret)
+	if (ret) {
+		mas->cur_speed_hz = 0;
 		return ret;
+	}
 
 	return 0;
 }
@@ -435,18 +479,15 @@ spi_gsi_callback_result(void *cb, const struct dmaengine_result *result)
 {
 	struct spi_controller *spi = cb;
 
-	spi->cur_msg->status = -EIO;
+	/* Leave success to the SPI core so it counts and advances the transfer. */
 	if (result->result != DMA_TRANS_NOERROR) {
+		spi->cur_msg->status = -EIO;
 		dev_err(&spi->dev, "DMA txn failed: %d\n", result->result);
-		spi_finalize_current_transfer(spi);
-		return;
-	}
-
-	if (!result->residue) {
-		spi->cur_msg->status = 0;
-		dev_dbg(&spi->dev, "DMA txn completed\n");
-	} else {
+	} else if (result->residue) {
+		spi->cur_msg->status = -EIO;
 		dev_err(&spi->dev, "DMA xfer has pending: %d\n", result->residue);
+	} else {
+		dev_dbg(&spi->dev, "DMA txn completed\n");
 	}
 
 	spi_finalize_current_transfer(spi);
@@ -506,8 +547,13 @@ static int setup_gsi_xfer(struct spi_transfer *xfer, struct spi_geni_master *mas
 			peripheral.fragmentation = FRAGMENTATION;
 	}
 
+	ret = dmaengine_slave_config(mas->tx, &config);
+	if (ret)
+		return ret;
 	if (peripheral.cmd & SPI_RX) {
-		dmaengine_slave_config(mas->rx, &config);
+		ret = dmaengine_slave_config(mas->rx, &config);
+		if (ret)
+			return ret;
 		rx_desc = dmaengine_prep_slave_sg(mas->rx, xfer->rx_sg.sgl, xfer->rx_sg.nents,
 						  DMA_DEV_TO_MEM, flags);
 		if (!rx_desc) {
@@ -520,7 +566,6 @@ static int setup_gsi_xfer(struct spi_transfer *xfer, struct spi_geni_master *mas
 	 * Prepare the TX always, even for RX or tx_buf being null, we would
 	 * need TX to be prepared per GSI spec
 	 */
-	dmaengine_slave_config(mas->tx, &config);
 	tx_desc = dmaengine_prep_slave_sg(mas->tx, xfer->tx_sg.sgl, xfer->tx_sg.nents,
 					  DMA_MEM_TO_DEV, flags);
 	if (!tx_desc) {
@@ -531,9 +576,14 @@ static int setup_gsi_xfer(struct spi_transfer *xfer, struct spi_geni_master *mas
 	tx_desc->callback_result = spi_gsi_callback_result;
 	tx_desc->callback_param = spi;
 
-	if (peripheral.cmd & SPI_RX)
-		dmaengine_submit(rx_desc);
-	dmaengine_submit(tx_desc);
+	if (peripheral.cmd & SPI_RX) {
+		ret = dma_submit_error(dmaengine_submit(rx_desc));
+		if (ret)
+			return ret;
+	}
+	ret = dma_submit_error(dmaengine_submit(tx_desc));
+	if (ret)
+		return ret;
 
 	if (peripheral.cmd & SPI_RX)
 		dma_async_issue_pending(mas->rx);
@@ -583,6 +633,9 @@ static int spi_geni_prepare_message(struct spi_controller *spi,
 {
 	struct spi_geni_master *mas = spi_controller_get_devdata(spi);
 	int ret;
+
+	if (mas->power_fault || mas->needs_reinit)
+		return -EIO;
 
 	switch (mas->cur_xfer_mode) {
 	case GENI_SE_FIFO:
@@ -653,6 +706,15 @@ err_rx:
 err_tx:
 	mas->tx = NULL;
 	return ret;
+}
+
+/* Called with runtime PM serialized or a runtime reference held. */
+static void spi_geni_enable_irq(struct spi_geni_master *mas)
+{
+	if (mas->initialized && !mas->needs_reinit && !mas->power_fault && !mas->irq_enabled) {
+		enable_irq(mas->irq);
+		mas->irq_enabled = true;
+	}
 }
 
 static int spi_geni_init(struct spi_geni_master *mas)
@@ -755,6 +817,8 @@ static int spi_geni_init(struct spi_geni_master *mas)
 	}
 
 	mas->initialized = true;
+	mas->needs_reinit = false;
+	spi_geni_enable_irq(mas);
 
 out_pm:
 	pm_runtime_mark_last_busy(mas->dev);
@@ -764,6 +828,10 @@ out_pm:
 
 static unsigned int geni_byte_per_fifo_word(struct spi_geni_master *mas)
 {
+	/* A stale watermark may precede the first transfer after a reset. */
+	if (!mas->cur_bits_per_word)
+		return sizeof(u32);
+
 	/*
 	 * Calculate how many bytes we'll put in each FIFO word.  If the
 	 * transfer words don't pack cleanly into a FIFO word we'll just put
@@ -892,12 +960,12 @@ static int setup_se_xfer(struct spi_transfer *xfer,
 	if (ret)
 		return ret;
 
-	mas->tx_rem_bytes = 0;
-	mas->rx_rem_bytes = 0;
-
 	len = get_xfer_len_in_words(xfer, mas);
 
-	mas->cur_xfer = xfer;
+	/* Publish the transfer, configure the FIFOs and start it as a unit. */
+	spin_lock_irq(&mas->lock);
+	mas->tx_rem_bytes = 0;
+	mas->rx_rem_bytes = 0;
 	if (xfer->tx_buf) {
 		m_cmd |= SPI_TX_ONLY;
 		mas->tx_rem_bytes = xfer->len;
@@ -926,11 +994,7 @@ static int setup_se_xfer(struct spi_transfer *xfer,
 		mas->cur_xfer_mode = GENI_SE_DMA;
 	geni_se_select_mode(se, mas->cur_xfer_mode);
 
-	/*
-	 * Lock around right before we start the transfer since our
-	 * interrupt could come in at any time now.
-	 */
-	spin_lock_irq(&mas->lock);
+	mas->cur_xfer = xfer;
 	geni_se_setup_m_cmd(se, m_cmd, FRAGMENTATION);
 
 	if (mas->cur_xfer_mode == GENI_SE_DMA) {
@@ -956,8 +1020,12 @@ static int spi_geni_transfer_one(struct spi_controller *spi,
 	struct spi_geni_master *mas = spi_controller_get_devdata(spi);
 	int ret;
 
+	if (spi->cur_msg->status != -EINPROGRESS)
+		return spi->cur_msg->status;
 	if (spi_geni_is_abort_still_pending(mas))
 		return -EBUSY;
+
+	xfer->error &= ~SPI_TRANS_FAIL_IO;
 
 	/* Terminate and return success for 0 byte length transfer */
 	if (!xfer->len)
@@ -980,20 +1048,26 @@ static irqreturn_t geni_spi_isr(int irq, void *data)
 	struct geni_se *se = &mas->se;
 	u32 m_irq, s_irq, dma_tx_status, dma_rx_status;
 
+	spin_lock(&mas->lock);
 	m_irq = readl(se->base + SE_GENI_M_IRQ_STATUS);
 	s_irq = readl_relaxed(se->base + SE_GENI_S_IRQ_STATUS);
 	dma_tx_status = readl_relaxed(se->base + SE_DMA_TX_IRQ_STAT);
 	dma_rx_status = readl_relaxed(se->base + SE_DMA_RX_IRQ_STAT);
 
-	if (!m_irq && !s_irq && !dma_tx_status && !dma_rx_status)
+	if (!m_irq && !s_irq && !dma_tx_status && !dma_rx_status) {
+		spin_unlock(&mas->lock);
 		return IRQ_NONE;
+	}
 
 	if (m_irq & (M_CMD_OVERRUN_EN | M_ILLEGAL_CMD_EN | M_CMD_FAILURE_EN |
 		     M_RX_FIFO_RD_ERR_EN | M_RX_FIFO_WR_ERR_EN |
-		     M_TX_FIFO_RD_ERR_EN | M_TX_FIFO_WR_ERR_EN))
-		dev_warn(mas->dev, "Unexpected IRQ err status %#010x\n", m_irq);
-
-	spin_lock(&mas->lock);
+		     M_TX_FIFO_RD_ERR_EN | M_TX_FIFO_WR_ERR_EN)) {
+		if (mas->cur_xfer)
+			mas->cur_xfer->error |= SPI_TRANS_FAIL_IO;
+		else
+			WRITE_ONCE(mas->cs_error, true);
+		dev_warn_ratelimited(mas->dev, "Unexpected IRQ err status %#010x\n", m_irq);
+	}
 
 	if (mas->cur_xfer_mode == GENI_SE_FIFO) {
 		if (dma_tx_status)
@@ -1003,13 +1077,11 @@ static irqreturn_t geni_spi_isr(int irq, void *data)
 		if ((m_irq & M_RX_FIFO_WATERMARK_EN) || (m_irq & M_RX_FIFO_LAST_EN))
 			geni_spi_handle_rx(mas);
 
-		if (m_irq & M_TX_FIFO_WATERMARK_EN)
+		if ((m_irq & M_TX_FIFO_WATERMARK_EN) && !(m_irq & M_CMD_DONE_EN))
 			geni_spi_handle_tx(mas);
 
 		if (m_irq & M_CMD_DONE_EN) {
 			if (mas->cur_xfer) {
-				spi_finalize_current_transfer(spi);
-				mas->cur_xfer = NULL;
 				/*
 				 * If this happens, then a CMD_DONE came before all the
 				 * Tx buffer bytes were sent out. This is unusual, log
@@ -1031,13 +1103,19 @@ static irqreturn_t geni_spi_isr(int irq, void *data)
 				if (mas->rx_rem_bytes)
 					dev_err(mas->dev, "Premature done. rx_rem = %d bpw%d\n",
 						mas->rx_rem_bytes, mas->cur_bits_per_word);
+				if (mas->tx_rem_bytes || mas->rx_rem_bytes)
+					mas->cur_xfer->error |= SPI_TRANS_FAIL_IO;
+				mas->cur_xfer = NULL;
+				spi_finalize_current_transfer(spi);
 			} else {
 				complete(&mas->cs_done);
 			}
 		}
 	} else if (mas->cur_xfer_mode == GENI_SE_DMA) {
-		const struct spi_transfer *xfer = mas->cur_xfer;
+		struct spi_transfer *xfer = mas->cur_xfer;
 
+		if (xfer && ((dma_tx_status & TX_SBE) || (dma_rx_status & RX_SBE)))
+			xfer->error |= SPI_TRANS_FAIL_IO;
 		if (dma_tx_status)
 			writel(dma_tx_status, se->base + SE_DMA_TX_IRQ_CLR);
 		if (dma_rx_status)
@@ -1051,8 +1129,8 @@ static irqreturn_t geni_spi_isr(int irq, void *data)
 		if (dma_rx_status & RX_RESET_DONE)
 			complete(&mas->rx_reset_done);
 		if (!mas->tx_rem_bytes && !mas->rx_rem_bytes && xfer) {
-			spi_finalize_current_transfer(spi);
 			mas->cur_xfer = NULL;
+			spi_finalize_current_transfer(spi);
 		}
 	} else {
 		if (dma_tx_status)
@@ -1086,6 +1164,26 @@ static irqreturn_t geni_spi_isr(int irq, void *data)
 	spin_unlock(&mas->lock);
 
 	return IRQ_HANDLED;
+}
+
+/* Runs after PM has stopped, before devres releases the IRQ or SE clocks. */
+static void spi_geni_release_power(void *data)
+{
+	struct spi_geni_master *mas = data;
+
+	if (mas->irq_enabled) {
+		disable_irq(mas->irq);
+		mas->irq_enabled = false;
+	}
+	if (mas->resources_on) {
+		dev_pm_opp_set_rate(mas->dev, 0);
+		if (geni_se_resources_off(&mas->se)) {
+			dev_err(mas->dev, "Failed to release SPI resources\n");
+			return;
+		}
+		mas->resources_on = false;
+	}
+	geni_icc_disable(&mas->se);
 }
 
 static int spi_geni_probe(struct platform_device *pdev)
@@ -1162,6 +1260,14 @@ static int spi_geni_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	/* PM must be disabled before devres releases the IRQ on unbind. */
+	ret = devm_request_irq(dev, mas->irq, geni_spi_isr, IRQF_NO_AUTOEN, dev_name(dev), spi);
+	if (ret)
+		return ret;
+	ret = devm_add_action(dev, spi_geni_release_power, mas);
+	if (ret)
+		return ret;
+
 	pm_runtime_use_autosuspend(&pdev->dev);
 	pm_runtime_set_autosuspend_delay(&pdev->dev, 250);
 	ret = devm_pm_runtime_enable(dev);
@@ -1196,28 +1302,9 @@ static int spi_geni_probe(struct platform_device *pdev)
 	 */
 	if (mas->cur_xfer_mode == GENI_GPI_DMA)
 		spi->flags = SPI_CONTROLLER_MUST_TX;
-
-	ret = devm_request_irq(dev, mas->irq, geni_spi_isr, 0, dev_name(dev), spi);
-	if (ret)
-		return ret;
+	spi->flags |= SPI_CONTROLLER_CHECK_QUEUE_PM;
 
 	return devm_spi_register_controller(dev, spi);
-}
-
-static int __maybe_unused spi_geni_runtime_suspend(struct device *dev)
-{
-	struct spi_controller *spi = dev_get_drvdata(dev);
-	struct spi_geni_master *mas = spi_controller_get_devdata(spi);
-	int ret;
-
-	/* Drop the performance state vote */
-	dev_pm_opp_set_rate(dev, 0);
-
-	ret = geni_se_resources_off(&mas->se);
-	if (ret)
-		return ret;
-
-	return geni_icc_disable(&mas->se);
 }
 
 static int __maybe_unused spi_geni_runtime_resume(struct device *dev)
@@ -1226,20 +1313,81 @@ static int __maybe_unused spi_geni_runtime_resume(struct device *dev)
 	struct spi_geni_master *mas = spi_controller_get_devdata(spi);
 	int ret;
 
+	mas->power_fault = true;
 	ret = geni_icc_enable(&mas->se);
 	if (ret)
-		return ret;
+		goto disable_icc;
+	if (!mas->resources_on) {
+		ret = geni_se_resources_on(&mas->se);
+		if (ret)
+			goto disable_icc;
+		mas->resources_on = true;
+	} else {
+		/* A rejected sleep state can leave clocks on but pins uncertain. */
+		ret = pinctrl_pm_select_default_state(dev);
+		if (ret)
+			return ret;
+	}
+	ret = dev_pm_opp_set_rate(dev, mas->cur_sclk_hz);
+	if (!ret) {
+		mas->power_fault = false;
+		spi_geni_enable_irq(mas);
+		return 0;
+	}
 
-	ret = geni_se_resources_on(&mas->se);
+	if (geni_se_resources_off(&mas->se))
+		return ret;
+	mas->resources_on = false;
+disable_icc:
+	if (!mas->resources_on)
+		geni_icc_disable(&mas->se);
+	return ret;
+}
+
+static int __maybe_unused spi_geni_runtime_suspend(struct device *dev)
+{
+	struct spi_controller *spi = dev_get_drvdata(dev);
+	struct spi_geni_master *mas = spi_controller_get_devdata(spi);
+	int ret;
+
+	if (mas->irq_enabled) {
+		disable_irq(mas->irq);
+		mas->irq_enabled = false;
+	}
+	ret = dev_pm_opp_set_rate(dev, 0);
 	if (ret)
-		return ret;
+		goto restore;
 
-	return dev_pm_opp_set_rate(mas->dev, mas->cur_sclk_hz);
+	if (mas->resources_on) {
+		ret = geni_se_resources_off(&mas->se);
+		if (ret)
+			goto restore;
+		mas->resources_on = false;
+	}
+
+	ret = geni_icc_disable(&mas->se);
+	if (!ret) {
+		mas->suspend_retries = 0;
+		return 0;
+	}
+restore:
+	/* Leave runtime PM active and retryable only after a full rollback. */
+	if (!spi_geni_runtime_resume(dev)) {
+		if (mas->suspend_retries < 2) {
+			mas->suspend_retries++;
+			pm_runtime_mark_last_busy(dev);
+		}
+		return -EBUSY;
+	}
+	dev_err(dev, "Failed to roll back resource shutdown\n");
+	return -EIO;
 }
 
 static int __maybe_unused spi_geni_suspend(struct device *dev)
 {
 	struct spi_controller *spi = dev_get_drvdata(dev);
+	struct spi_geni_master *mas = spi_controller_get_devdata(spi);
+	bool stopped = spi->flags & SPI_CONTROLLER_SUSPENDED;
 	int ret;
 
 	ret = spi_controller_suspend(spi);
@@ -1247,7 +1395,7 @@ static int __maybe_unused spi_geni_suspend(struct device *dev)
 		return ret;
 
 	ret = pm_runtime_force_suspend(dev);
-	if (ret)
+	if (ret && !stopped && !mas->power_fault && !mas->needs_reinit)
 		spi_controller_resume(spi);
 
 	return ret;
@@ -1259,6 +1407,8 @@ static int __maybe_unused spi_geni_resume(struct device *dev)
 	struct spi_geni_master *mas = spi_controller_get_devdata(spi);
 	int ret;
 
+	if (pm_suspend_target_state == PM_SUSPEND_MEM)
+		mas->needs_reinit = true;
 	ret = pm_runtime_force_resume(dev);
 	if (ret)
 		return ret;
@@ -1268,14 +1418,13 @@ static int __maybe_unused spi_geni_resume(struct device *dev)
 	 * engine setup (FIFO/packing/mode registers).  Reinitialize it before
 	 * the controller starts queueing transfers again.
 	 */
-	if (pm_suspend_target_state == PM_SUSPEND_MEM) {
-		disable_irq(mas->irq);
+	if (mas->needs_reinit) {
 		mas->cur_speed_hz = 0;
 		mas->last_mode = ~0U;
 		mas->cur_bits_per_word = 0;
 		mas->cs_flag = false;
+		spi->last_cs_index_mask = 0;
 		ret = spi_geni_init(mas);
-		enable_irq(mas->irq);
 		if (ret) {
 			dev_err(dev, "Failed to reinitialize SPI after resume: %d\n",
 				ret);
@@ -1283,11 +1432,8 @@ static int __maybe_unused spi_geni_resume(struct device *dev)
 		}
 	}
 
-	ret = spi_controller_resume(spi);
-	if (ret)
-		pm_runtime_force_suspend(dev);
-
-	return ret;
+	/* A failed restart keeps the SPI gate closed, with runtime PM balanced. */
+	return spi_controller_resume(spi);
 }
 
 static const struct dev_pm_ops spi_geni_pm_ops = {

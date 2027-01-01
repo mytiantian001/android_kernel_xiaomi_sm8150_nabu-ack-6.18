@@ -611,6 +611,8 @@ struct spi_controller {
 	 * assert/de-assert more than one chip select at once.
 	 */
 #define SPI_CONTROLLER_MULTI_CS		BIT(7)
+	/* Driver aborts suspend on stop failure and keeps the bus powered. */
+#define SPI_CONTROLLER_CHECK_QUEUE_PM	BIT(8)
 
 	/* Flag indicating if the allocation of this struct is devres-managed */
 	bool			devm_allocated;

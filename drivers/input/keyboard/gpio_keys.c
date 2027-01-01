@@ -32,6 +32,8 @@
 #include <dt-bindings/input/gpio-keys.h>
 
 static BLOCKING_NOTIFIER_HEAD(gpio_keys_lid_notifier);
+static DEFINE_MUTEX(lid_lock);
+static struct gpio_button_data *lid;
 
 struct gpio_button_data {
 	const struct gpio_keys_button *button;
@@ -52,19 +54,104 @@ struct gpio_button_data {
 	unsigned int wakeup_trigger_type;
 
 	spinlock_t lock;
+	atomic_t key_sample;
+	u32 reported_sample;
 	bool disabled;
 	bool key_pressed;
 	bool suspended;
 	bool debounce_use_hrtimer;
+	bool debounce_awake;
 };
 
 struct gpio_keys_drvdata {
 	const struct gpio_keys_platform_data *pdata;
 	struct input_dev *input;
 	struct mutex disable_lock;
+	/* Serializes IRQ scheduling and the shared debounce wake hold. */
+	spinlock_t wake_lock;
+	unsigned int awake_buttons;
 	unsigned short *keymap;
 	struct gpio_button_data data[];
 };
+
+static bool gpio_keys_is_lid(struct gpio_button_data *bdata)
+{
+	const struct gpio_keys_button *button = bdata->button;
+
+	return button->enable_notify_chain && button->type == EV_SW &&
+	       button->code == SW_LID && bdata->gpiod;
+}
+
+/* A NULL sample means unknown. Never interpret a GPIO read error as open. */
+static int gpio_keys_read_lid(void)
+{
+	lockdep_assert_held(&lid_lock);
+	if (!lid || lid->disabled)
+		return -ENODEV;
+	return gpiod_get_value_cansleep(lid->gpiod);
+}
+
+bool gpio_keys_lid_is_open(void)
+{
+	guard(mutex)(&lid_lock);
+	return gpio_keys_read_lid() == 0;
+}
+EXPORT_SYMBOL_GPL(gpio_keys_lid_is_open);
+
+static void gpio_keys_notify_lid(int state)
+{
+	lockdep_assert_held(&lid_lock);
+	blocking_notifier_call_chain(&gpio_keys_lid_notifier, SW_LID, state < 0 ? NULL : &state);
+}
+
+static void gpio_keys_report_lid(struct gpio_button_data *bdata, bool debounce)
+{
+	int state;
+
+	lockdep_assert_held(&lid_lock);
+	if (bdata != lid)
+		return;
+	state = gpio_keys_read_lid();
+	/* A newer IRQ may have restarted debounce while we waited for lid_lock. */
+	if (debounce && delayed_work_pending(&bdata->work))
+		return;
+	gpio_keys_notify_lid(state);
+	if (state >= 0) {
+		input_report_switch(bdata->input, SW_LID, state);
+		input_sync(bdata->input);
+	}
+}
+
+static void gpio_keys_remove_lid(void *data)
+{
+	guard(mutex)(&lid_lock);
+	if (lid == data) {
+		lid = NULL;
+		gpio_keys_notify_lid(-ENODEV);
+	}
+}
+
+static void gpio_keys_gpio_report_event(struct gpio_button_data *bdata, bool debounce);
+
+static void gpio_keys_button_disabled(struct gpio_button_data *bdata, bool disabled)
+{
+	if (!gpio_keys_is_lid(bdata)) {
+		bdata->disabled = disabled;
+		if (bdata->gpiod && (bdata->button->type ?: EV_KEY) == EV_KEY) {
+			/* Cancelling debounce can also cancel the only key-up. */
+			if (disabled)
+				input_report_key(bdata->input, *bdata->code, 0);
+			else
+				gpio_keys_gpio_report_event(bdata, false);
+			input_sync(bdata->input);
+		}
+		return;
+	}
+
+	guard(mutex)(&lid_lock);
+	bdata->disabled = disabled;
+	gpio_keys_report_lid(bdata, false);
+}
 
 /*
  * SYSFS interface for enabling/disabling keys and switches:
@@ -130,6 +217,23 @@ static const unsigned long *get_bm_events_by_type(struct input_dev *dev,
 	return (type == EV_KEY) ? dev->keybit : dev->swbit;
 }
 
+/* All buttons share the parent's wakeup source, including during cancellation. */
+static void gpio_keys_finish_debounce(struct gpio_button_data *bdata)
+{
+	struct gpio_keys_drvdata *ddata = input_get_drvdata(bdata->input);
+
+	if (!bdata->button->wakeup || !bdata->gpiod)
+		return;
+
+	guard(spinlock_irqsave)(&ddata->wake_lock);
+	if (!bdata->debounce_awake || delayed_work_pending(&bdata->work) ||
+	    hrtimer_is_queued(&bdata->debounce_timer))
+		return;
+	bdata->debounce_awake = false;
+	if (!--ddata->awake_buttons)
+		pm_relax(bdata->input->dev.parent);
+}
+
 static void gpio_keys_quiesce_key(void *data)
 {
 	struct gpio_button_data *bdata = data;
@@ -140,6 +244,7 @@ static void gpio_keys_quiesce_key(void *data)
 		hrtimer_cancel(&bdata->debounce_timer);
 	else
 		cancel_delayed_work_sync(&bdata->work);
+	gpio_keys_finish_debounce(bdata);
 }
 
 /**
@@ -163,7 +268,7 @@ static void gpio_keys_disable_button(struct gpio_button_data *bdata)
 		 */
 		disable_irq(bdata->irq);
 		gpio_keys_quiesce_key(bdata);
-		bdata->disabled = true;
+		gpio_keys_button_disabled(bdata, true);
 	}
 }
 
@@ -181,7 +286,7 @@ static void gpio_keys_enable_button(struct gpio_button_data *bdata)
 {
 	if (bdata->disabled) {
 		enable_irq(bdata->irq);
-		bdata->disabled = false;
+		gpio_keys_button_disabled(bdata, false);
 	}
 }
 
@@ -212,6 +317,7 @@ static ssize_t gpio_keys_attr_show_helper(struct gpio_keys_drvdata *ddata,
 	if (!bits)
 		return -ENOMEM;
 
+	guard(mutex)(&ddata->disable_lock);
 	for (i = 0; i < ddata->pdata->nbuttons; i++) {
 		struct gpio_button_data *bdata = &ddata->data[i];
 
@@ -360,23 +466,40 @@ static struct attribute *gpio_keys_attrs[] = {
 };
 ATTRIBUTE_GROUPS(gpio_keys);
 
-static void gpio_keys_gpio_report_event(struct gpio_button_data *bdata)
+static void gpio_keys_gpio_report_event(struct gpio_button_data *bdata, bool debounce)
 {
 	const struct gpio_keys_button *button = bdata->button;
 	struct input_dev *input = bdata->input;
 	unsigned int type = button->type ?: EV_KEY;
+	u32 sample = 0;
 	int state;
 
+	if (gpio_keys_is_lid(bdata)) {
+		guard(mutex)(&lid_lock);
+		if (!bdata->disabled)
+			gpio_keys_report_lid(bdata, debounce);
+		return;
+	}
+
+	/* A debounce callback can overtake a synchronous open/resume or re-enable. */
+	if (type == EV_KEY)
+		sample = atomic_inc_return(&bdata->key_sample);
 	state = bdata->debounce_use_hrtimer ?
-			gpiod_get_value(bdata->gpiod) :
-			gpiod_get_value_cansleep(bdata->gpiod);
+		gpiod_get_value(bdata->gpiod) : gpiod_get_value_cansleep(bdata->gpiod);
 	if (state < 0) {
 		dev_err(input->dev.parent,
 			"failed to get gpio state: %d\n", state);
 		return;
 	}
 
-	if (type == EV_ABS) {
+	if (type == EV_KEY) {
+		guard(spinlock_irqsave)(&bdata->lock);
+		/* A failed read cannot supersede a valid key release. */
+		if ((s32)(sample - bdata->reported_sample) > 0) {
+			bdata->reported_sample = sample;
+			input_report_key(input, *bdata->code, state);
+		}
+	} else if (type == EV_ABS) {
 		if (state)
 			input_event(input, type, button->code, button->value);
 	} else {
@@ -390,11 +513,10 @@ static void gpio_keys_gpio_report_event(struct gpio_button_data *bdata)
 
 static void gpio_keys_debounce_event(struct gpio_button_data *bdata)
 {
-	gpio_keys_gpio_report_event(bdata);
+	gpio_keys_gpio_report_event(bdata, true);
 	input_sync(bdata->input);
 
-	if (bdata->button->wakeup)
-		pm_relax(bdata->input->dev.parent);
+	gpio_keys_finish_debounce(bdata);
 }
 
 static void gpio_keys_gpio_work_func(struct work_struct *work)
@@ -418,14 +540,20 @@ static enum hrtimer_restart gpio_keys_debounce_timer(struct hrtimer *t)
 static irqreturn_t gpio_keys_gpio_isr(int irq, void *dev_id)
 {
 	struct gpio_button_data *bdata = dev_id;
+	struct gpio_keys_drvdata *ddata = input_get_drvdata(bdata->input);
 
 	BUG_ON(irq != bdata->irq);
 
+	guard(spinlock_irqsave)(&ddata->wake_lock);
 	if (bdata->button->wakeup) {
 		const struct gpio_keys_button *button = bdata->button;
 
+		if (!bdata->debounce_awake) {
+			bdata->debounce_awake = true;
+			ddata->awake_buttons++;
+		}
 		pm_stay_awake(bdata->input->dev.parent);
-		if (bdata->suspended  &&
+		if (READ_ONCE(bdata->suspended) &&
 		    (button->type == 0 || button->type == EV_KEY)) {
 			/*
 			 * Simulate wakeup key press in case the key has
@@ -477,8 +605,15 @@ static irqreturn_t gpio_keys_irq_isr(int irq, void *dev_id)
 	guard(spinlock_irqsave)(&bdata->lock);
 
 	if (!bdata->key_pressed) {
-		if (bdata->button->wakeup)
-			pm_wakeup_event(bdata->input->dev.parent, 0);
+		if (bdata->button->wakeup) {
+			struct gpio_keys_drvdata *ddata = input_get_drvdata(input);
+
+			guard(spinlock_irqsave)(&ddata->wake_lock);
+			if (ddata->awake_buttons)
+				pm_stay_awake(input->dev.parent);
+			else
+				pm_wakeup_event(input->dev.parent, 0);
+		}
 
 		input_report_key(input, *bdata->code, 1);
 		input_sync(input);
@@ -719,10 +854,11 @@ static void gpio_keys_report_state(struct gpio_keys_drvdata *ddata)
 	struct input_dev *input = ddata->input;
 	int i;
 
+	guard(mutex)(&ddata->disable_lock);
 	for (i = 0; i < ddata->pdata->nbuttons; i++) {
 		struct gpio_button_data *bdata = &ddata->data[i];
-		if (bdata->gpiod)
-			gpio_keys_gpio_report_event(bdata);
+		if (bdata->gpiod && !bdata->disabled)
+			gpio_keys_gpio_report_event(bdata, false);
 	}
 	input_sync(input);
 }
@@ -854,13 +990,22 @@ MODULE_DEVICE_TABLE(of, gpio_keys_of_match);
  * Register a callback to be notified of lid/cover switch state changes
  * for buttons that have linux,notify-chain property set.
  * The callback receives the switch code (e.g. SW_LID) and a pointer to
- * the state (0 = open, 1 = closed).
+ * the state (0 = open, 1 = closed), or NULL if unavailable.
  *
  * Returns 0 on success, negative errno on failure.
  */
 __maybe_unused int gpio_keys_lid_notifier_register(struct notifier_block *nb)
 {
-	return blocking_notifier_chain_register(&gpio_keys_lid_notifier, nb);
+	int ret, state;
+
+	/* Serialize the initial sample with debounce, resume and unbind. */
+	guard(mutex)(&lid_lock);
+	ret = blocking_notifier_chain_register(&gpio_keys_lid_notifier, nb);
+	if (!ret) {
+		state = gpio_keys_read_lid();
+		nb->notifier_call(nb, SW_LID, state < 0 ? NULL : &state);
+	}
+	return ret;
 }
 EXPORT_SYMBOL_GPL(gpio_keys_lid_notifier_register);
 
@@ -872,9 +1017,20 @@ EXPORT_SYMBOL_GPL(gpio_keys_lid_notifier_register);
  */
 __maybe_unused int gpio_keys_lid_notifier_unregister(struct notifier_block *nb)
 {
+	guard(mutex)(&lid_lock);
 	return blocking_notifier_chain_unregister(&gpio_keys_lid_notifier, nb);
 }
 EXPORT_SYMBOL_GPL(gpio_keys_lid_notifier_unregister);
+
+static void gpio_keys_remove_wakeup(void *data)
+{
+	static const struct attribute wakeup = { .name = "wakeup" };
+	struct device *dev = data;
+
+	if (IS_ENABLED(CONFIG_PM_SLEEP))
+		sysfs_remove_file_from_group(&dev->kobj, &wakeup, power_group_name);
+	device_init_wakeup(dev, false);
+}
 
 static int gpio_keys_probe(struct platform_device *pdev)
 {
@@ -884,7 +1040,6 @@ static int gpio_keys_probe(struct platform_device *pdev)
 	struct gpio_keys_drvdata *ddata;
 	struct input_dev *input;
 	int i, error;
-	int wakeup = 0;
 
 	if (!pdata) {
 		pdata = gpio_keys_get_devtree_pdata(dev);
@@ -914,6 +1069,7 @@ static int gpio_keys_probe(struct platform_device *pdev)
 	ddata->pdata = pdata;
 	ddata->input = input;
 	mutex_init(&ddata->disable_lock);
+	spin_lock_init(&ddata->wake_lock);
 
 	platform_set_drvdata(pdev, ddata);
 	input_set_drvdata(input, ddata);
@@ -938,6 +1094,18 @@ static int gpio_keys_probe(struct platform_device *pdev)
 		__set_bit(EV_REP, input->evbit);
 
 	for (i = 0; i < pdata->nbuttons; i++) {
+		if (!pdata->buttons[i].wakeup)
+			continue;
+		error = devm_add_action(dev, gpio_keys_remove_wakeup, dev);
+		if (error)
+			return error;
+		error = device_init_wakeup(dev, true);
+		if (error)
+			return error;
+		break;
+	}
+
+	for (i = 0; i < pdata->nbuttons; i++) {
 		const struct gpio_keys_button *button = &pdata->buttons[i];
 
 		if (!dev_get_platdata(dev)) {
@@ -956,12 +1124,24 @@ static int gpio_keys_probe(struct platform_device *pdev)
 			fwnode_handle_put(child);
 			return error;
 		}
-
-		if (button->wakeup)
-			wakeup = 1;
 	}
 
 	fwnode_handle_put(child);
+
+	for (i = 0; i < pdata->nbuttons; i++) {
+		struct gpio_button_data *bdata = &ddata->data[i];
+
+		if (!gpio_keys_is_lid(bdata))
+			continue;
+		error = devm_add_action(dev, gpio_keys_remove_lid, bdata);
+		if (error)
+			return error;
+		guard(mutex)(&lid_lock);
+		if (lid)
+			return -EBUSY;
+		lid = bdata;
+		gpio_keys_notify_lid(gpio_keys_read_lid());
+	}
 
 	error = input_register_device(input);
 	if (error) {
@@ -969,8 +1149,6 @@ static int gpio_keys_probe(struct platform_device *pdev)
 			error);
 		return error;
 	}
-
-	device_init_wakeup(dev, wakeup);
 
 	return 0;
 }
@@ -1044,14 +1222,17 @@ gpio_keys_enable_wakeup(struct gpio_keys_drvdata *ddata)
 	int error;
 	int i;
 
+	guard(mutex)(&ddata->disable_lock);
 	for (i = 0; i < ddata->pdata->nbuttons; i++) {
 		bdata = &ddata->data[i];
+		if (bdata->disabled)
+			continue;
 		if (bdata->button->wakeup) {
 			error = gpio_keys_button_enable_wakeup(bdata);
 			if (error)
 				goto err_out;
 		}
-		bdata->suspended = true;
+		WRITE_ONCE(bdata->suspended, true);
 	}
 
 	return 0;
@@ -1059,9 +1240,9 @@ gpio_keys_enable_wakeup(struct gpio_keys_drvdata *ddata)
 err_out:
 	while (i--) {
 		bdata = &ddata->data[i];
-		if (bdata->button->wakeup)
+		if (bdata->suspended && bdata->button->wakeup)
 			gpio_keys_button_disable_wakeup(bdata);
-		bdata->suspended = false;
+		WRITE_ONCE(bdata->suspended, false);
 	}
 
 	return error;
@@ -1073,11 +1254,12 @@ gpio_keys_disable_wakeup(struct gpio_keys_drvdata *ddata)
 	struct gpio_button_data *bdata;
 	int i;
 
+	guard(mutex)(&ddata->disable_lock);
 	for (i = 0; i < ddata->pdata->nbuttons; i++) {
 		bdata = &ddata->data[i];
-		bdata->suspended = false;
-		if (irqd_is_wakeup_set(irq_get_irq_data(bdata->irq)))
+		if (bdata->suspended && bdata->button->wakeup)
 			gpio_keys_button_disable_wakeup(bdata);
+		WRITE_ONCE(bdata->suspended, false);
 	}
 }
 

@@ -12,6 +12,7 @@
 
 #include <drm/drm_drv.h>
 #include <drm/drm_mode_config.h>
+#include <drm/drm_notifier.h>
 #include <drm/drm_vblank.h>
 #include <drm/clients/drm_client_setup.h>
 
@@ -212,15 +213,35 @@ struct drm_gpuvm *msm_kms_init_vm(struct drm_device *dev, struct device *mdss_de
 	return vm;
 }
 
+/* The DPU platform device can outlive its bound DRM components. */
+static DEFINE_MUTEX(msm_pm_lock);
+static struct task_struct *dsi_restore_task;
+
+bool msm_dsi_panel_restoring(void)
+{
+	return READ_ONCE(dsi_restore_task) == current;
+}
+EXPORT_SYMBOL_GPL(msm_dsi_panel_restoring);
+
+static void msm_kms_power_down(struct drm_device *dev)
+{
+	drm_atomic_helper_shutdown(dev);
+	/* The panel lock serializes this with the final admission check. */
+	nabu_drm_panel_notify(NABU_PANEL_SHUTDOWN);
+}
+
 void msm_drm_kms_unregister(struct device *dev)
 {
 	struct platform_device *pdev = to_platform_device(dev);
 	struct msm_drm_private *priv = platform_get_drvdata(pdev);
 	struct drm_device *ddev = priv->dev;
 
+	guard(mutex)(&msm_pm_lock);
+	priv->kms->pm_ready = false;
+	WRITE_ONCE(priv->kms->shutting_down, true);
 	if (IS_ENABLED(CONFIG_DRM_MSM_DSI))
 		msm_dsi_manager_dfps_sysfs(ddev, false);
-	drm_atomic_helper_shutdown(ddev);
+	msm_kms_power_down(ddev);
 }
 
 void msm_drm_kms_uninit(struct device *dev)
@@ -334,6 +355,7 @@ int msm_drm_kms_init(struct device *dev, const struct drm_driver *drv)
 	drm_mode_config_reset(ddev);
 
 	msm_mmu_set_fault_handler(to_msm_vm(kms->vm)->mmu, kms, msm_kms_fault_handler);
+	WRITE_ONCE(kms->shutting_down, false);
 
 	return 0;
 
@@ -344,34 +366,39 @@ err_msm_uninit:
 int msm_kms_pm_prepare(struct device *dev)
 {
 	struct msm_drm_private *priv = dev_get_drvdata(dev);
-	struct drm_device *ddev = priv ? priv->dev : NULL;
+	int ret;
 
-	if (!priv || !priv->kms)
+	guard(mutex)(&msm_pm_lock);
+	if (!priv || !priv->kms || !priv->kms->pm_ready)
 		return 0;
 
 	priv->kms->suspended = true;
 	if (priv->kms->dump_worker)
 		kthread_cancel_work_sync(&priv->kms->dump_work);
 
-	return drm_mode_config_helper_suspend(ddev);
+	ret = drm_mode_config_helper_suspend(priv->dev);
+	if (ret)
+		priv->kms->suspended = false;
+	return ret;
 }
 
 void msm_kms_pm_complete(struct device *dev)
 {
 	struct msm_drm_private *priv = dev_get_drvdata(dev);
-	struct drm_device *ddev = priv ? priv->dev : NULL;
 
-	if (!priv || !priv->kms)
+	guard(mutex)(&msm_pm_lock);
+	if (!priv || !priv->kms || !priv->kms->pm_ready || !priv->kms->suspended)
 		return;
 
-	drm_mode_config_helper_resume(ddev);
+	WRITE_ONCE(dsi_restore_task, current);
+	drm_mode_config_helper_resume(priv->dev);
+	WRITE_ONCE(dsi_restore_task, NULL);
 	priv->kms->suspended = false;
 }
 
 void msm_kms_shutdown(struct platform_device *pdev)
 {
 	struct msm_drm_private *priv = platform_get_drvdata(pdev);
-	struct drm_device *drm = priv ? priv->dev : NULL;
 
 	/*
 	 * Shutdown the hw if we're far enough along where things might be on.
@@ -380,8 +407,11 @@ void msm_kms_shutdown(struct platform_device *pdev)
 	 * msm_drm_init, drm_dev->registered is used as an indicator that the
 	 * shutdown will be successful.
 	 */
-	if (drm && drm->registered && priv->kms)
-		drm_atomic_helper_shutdown(drm);
+	guard(mutex)(&msm_pm_lock);
+	if (priv && priv->kms && priv->kms->pm_ready && priv->dev->registered) {
+		WRITE_ONCE(priv->kms->shutting_down, true);
+		msm_kms_power_down(priv->dev);
+	}
 }
 
 void msm_drm_kms_post_init(struct device *dev)
@@ -395,4 +425,8 @@ void msm_drm_kms_post_init(struct device *dev)
 	msm_boot_splash_init(ddev);
 	if (IS_ENABLED(CONFIG_DRM_MSM_DSI))
 		msm_dsi_manager_dfps_sysfs(ddev, true);
+	scoped_guard(mutex, &msm_pm_lock) {
+		priv->kms->suspended = false;
+		priv->kms->pm_ready = true;
+	}
 }

@@ -617,8 +617,12 @@ static void dpu_encoder_phys_vid_prepare_for_kickoff(
 static void dpu_encoder_phys_vid_disable(struct dpu_encoder_phys *phys_enc)
 {
 	unsigned long lock_flags;
-	int ret;
+	int ret = 0;
 	struct dpu_hw_intf_status intf_status = {0};
+
+	if (!phys_enc->parent || !phys_enc->parent->dev || !phys_enc->hw_intf ||
+	    !phys_enc->hw_intf->ops.enable_timing || phys_enc->enable_state == DPU_ENC_DISABLED)
+		msm_dsi_panel_powerdown_failed();
 
 	if (!phys_enc->parent || !phys_enc->parent->dev) {
 		DPU_ERROR("invalid encoder/device\n");
@@ -656,6 +660,7 @@ static void dpu_encoder_phys_vid_disable(struct dpu_encoder_phys *phys_enc)
 	if (dpu_encoder_phys_vid_is_master(phys_enc)) {
 		ret = dpu_encoder_phys_vid_wait_for_tx_complete(phys_enc);
 		if (ret) {
+			msm_dsi_panel_powerdown_failed();
 			atomic_set(&phys_enc->pending_kickoff_cnt, 0);
 			DRM_ERROR("wait disable failed: id:%u intf:%d ret:%d\n",
 				  DRMID(phys_enc->parent),
@@ -681,6 +686,14 @@ static void dpu_encoder_phys_vid_disable(struct dpu_encoder_phys *phys_enc)
 				  DRMID(phys_enc->parent),
 				  phys_enc->hw_intf->idx - INTF_0, ret);
 		}
+	}
+
+	/* Only the master has waited for the timing disable to latch. */
+	if (dpu_encoder_phys_vid_is_master(phys_enc) && msm_dsi_panel_powerdown()) {
+		if (phys_enc->hw_intf->ops.get_status)
+			phys_enc->hw_intf->ops.get_status(phys_enc->hw_intf, &intf_status);
+		if (ret || !phys_enc->hw_intf->ops.get_status || intf_status.is_en)
+			msm_dsi_panel_powerdown_failed();
 	}
 
 	dpu_encoder_helper_phys_cleanup(phys_enc);

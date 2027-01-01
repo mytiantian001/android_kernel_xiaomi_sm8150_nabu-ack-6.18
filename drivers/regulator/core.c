@@ -2902,6 +2902,23 @@ static int _regulator_handle_consumer_disable(struct regulator *regulator)
 	return 0;
 }
 
+/*
+ * A transient allocation failure may leave the private supply enabled.
+ * Retry once, only if this level still owns its last enable. A more
+ * distant ancestor failing after we dropped our vote must not be retried
+ * through this handle.
+ */
+static int regulator_release_supply(struct regulator *supply)
+{
+	unsigned int count = supply->enable_count;
+	int ret;
+
+	ret = _regulator_disable(supply);
+	if (ret == -ENOMEM && count == 1 && supply->enable_count == count)
+		ret = _regulator_disable(supply);
+	return ret;
+}
+
 /* locks held by regulator_enable() */
 static int _regulator_enable(struct regulator *regulator)
 {
@@ -2910,7 +2927,13 @@ static int _regulator_enable(struct regulator *regulator)
 
 	lockdep_assert_held_once(&rdev->mutex.base);
 
-	if (rdev->use_count == 0 && rdev->supply) {
+	/*
+	 * The SUPPLY consumer created by set_supply() is private to this
+	 * child. If its last disable failed, reuse that outstanding vote.
+	 * A boot-on child can have a separate machine constraints vote.
+	 */
+	if (!rdev->use_count && rdev->supply &&
+	    (rdev->constraints->boot_on || !rdev->supply->enable_count)) {
 		ret = _regulator_enable(rdev->supply);
 		if (ret < 0)
 			return ret;
@@ -2963,7 +2986,7 @@ err_consumer_disable:
 
 err_disable_supply:
 	if (rdev->use_count == 0 && rdev->supply)
-		_regulator_disable(rdev->supply);
+		regulator_release_supply(rdev->supply);
 
 	return ret;
 }
@@ -3074,7 +3097,7 @@ static int _regulator_disable(struct regulator *regulator)
 		ret = regulator_balance_voltage(rdev, PM_SUSPEND_ON);
 
 	if (ret == 0 && rdev->use_count == 0 && rdev->supply)
-		ret = _regulator_disable(rdev->supply);
+		ret = regulator_release_supply(rdev->supply);
 
 	return ret;
 }
@@ -3106,6 +3129,26 @@ int regulator_disable(struct regulator *regulator)
 	return ret;
 }
 EXPORT_SYMBOL_GPL(regulator_disable);
+
+/**
+ * regulator_has_enable_vote - check whether this consumer still holds a vote
+ * @regulator: consumer handle, serialized by its owner
+ *
+ * A failed regulator_disable() may have dropped this consumer's vote before
+ * a supply failed. The physical state alone cannot distinguish these cases.
+ *
+ * Return: true if the consumer has an outstanding enable.
+ */
+bool regulator_has_enable_vote(struct regulator *regulator)
+{
+	bool enabled;
+
+	regulator_lock(regulator->rdev);
+	enabled = regulator->enable_count != 0;
+	regulator_unlock(regulator->rdev);
+	return enabled;
+}
+EXPORT_SYMBOL_GPL(regulator_has_enable_vote);
 
 /* locks held by regulator_force_disable() */
 static int _regulator_force_disable(struct regulator_dev *rdev)
@@ -6051,6 +6094,9 @@ void regulator_unregister(struct regulator_dev *rdev)
 		return;
 
 	if (rdev->supply) {
+		if (!rdev->use_count && !rdev->constraints->boot_on &&
+		    regulator_has_enable_vote(rdev->supply))
+			regulator_disable(rdev->supply);
 		while (rdev->use_count--)
 			regulator_disable(rdev->supply);
 		regulator_put(rdev->supply);

@@ -13,6 +13,7 @@
 #include "dsi.h"
 #include "drm/drm_notifier.h"
 #include <linux/export.h>
+#include <linux/of.h>
 #include <linux/workqueue.h>
 
 #define DSI_CLOCK_MASTER	DSI_0
@@ -293,7 +294,9 @@ static DECLARE_WORK(dsi_blank_work, dsi_blank_work_fn);
 
 static void dsi_mgr_bridge_enable(struct drm_bridge *bridge)
 {
-	schedule_work(&dsi_blank_work);
+	/* Nabu's panel owns the touch reset and both notifications. */
+	if (!of_machine_is_compatible("xiaomi,nabu"))
+		schedule_work(&dsi_blank_work);
 }
 
 static void dsi_mgr_bridge_pre_enable(struct drm_bridge *bridge)
@@ -360,9 +363,15 @@ static void dsi_mgr_bridge_post_disable(struct drm_bridge *bridge)
 	struct mipi_dsi_host *host = msm_dsi->host;
 	bool is_bonded_dsi = IS_BONDED_DSI();
 	int ret;
+	enum drm_notifier_data notifier_data;
+
 	DBG("id=%d", id);
 
-	cancel_work_sync(&dsi_blank_work);
+	if (!of_machine_is_compatible("xiaomi,nabu")) {
+		cancel_work_sync(&dsi_blank_work);
+		notifier_data = MI_DRM_BLANK_POWERDOWN;
+		mi_drm_notifier_call_chain(MI_DRM_EARLY_EVENT_BLANK, &notifier_data);
+	}
 
 	/*
 	 * Do nothing with the host if it is slave-DSI in case of bonded DSI.
@@ -645,6 +654,38 @@ bool msm_dsi_is_master_dsi(struct msm_dsi *msm_dsi)
 const char *msm_dsi_get_te_source(struct msm_dsi *msm_dsi)
 {
 	return msm_dsi->te_source;
+}
+
+/* Only Nabu's bonded output is eligible. A modeset may disable it too. */
+bool msm_dsi_manager_blanking(struct drm_atomic_state *state)
+{
+	struct msm_dsi *master = dsi_mgr_get_dsi(msm_dsim_glb.master_dsi_link_id);
+	struct drm_connector_state *from, *to;
+	struct drm_crtc_state *old, *new;
+	struct drm_connector *conn;
+	int i;
+
+	if (!IS_BONDED_DSI() || !master || master->dev != state->dev || !master->encoder)
+		return false;
+
+	for_each_oldnew_connector_in_state(state, conn, from, to, i) {
+		if (conn->connector_type != DRM_MODE_CONNECTOR_DSI ||
+		    from->best_encoder != master->encoder || !from->crtc)
+			continue;
+		if ((to->crtc && to->crtc != from->crtc) ||
+		    (to->best_encoder && to->best_encoder != master->encoder))
+			return false;
+		old = drm_atomic_get_old_crtc_state(state, from->crtc);
+		new = drm_atomic_get_new_crtc_state(state, from->crtc);
+		return old && new && old->active && !new->active &&
+		       !old->self_refresh_active && !new->self_refresh_active &&
+		       old->encoder_mask == drm_encoder_mask(master->encoder) &&
+		       old->connector_mask == drm_connector_mask(conn) &&
+		       (to->crtc ? new->encoder_mask == old->encoder_mask &&
+				   new->connector_mask == old->connector_mask :
+				   !new->encoder_mask && !new->connector_mask);
+	}
+	return false;
 }
 
 /* The Nabu CSOT panel registers its exact 60/120 Hz mode pair. */

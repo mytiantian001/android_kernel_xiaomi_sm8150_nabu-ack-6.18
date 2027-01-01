@@ -1402,7 +1402,8 @@ static void dpu_encoder_virt_atomic_disable(struct drm_encoder *drm_enc,
 	trace_dpu_enc_disable(DRMID(drm_enc));
 
 	/* wait for idle */
-	dpu_encoder_wait_for_tx_complete(drm_enc);
+	if (dpu_encoder_wait_for_tx_complete(drm_enc))
+		msm_dsi_panel_powerdown_failed();
 
 	dpu_encoder_resource_control(drm_enc, DPU_ENC_RC_EVENT_PRE_STOP);
 
@@ -1416,6 +1417,7 @@ static void dpu_encoder_virt_atomic_disable(struct drm_encoder *drm_enc,
 
 	/* after phys waits for frame-done, should be no more frames pending */
 	if (atomic_xchg(&dpu_enc->frame_done_timeout_ms, 0)) {
+		msm_dsi_panel_powerdown_failed();
 		DPU_ERROR("enc%d timeout pending\n", drm_enc->base.id);
 		timer_delete_sync(&dpu_enc->frame_done_timer);
 	}

@@ -194,6 +194,7 @@ int devm_regulator_bulk_register_supply_alias(struct device *dev,
 /* regulator output control and status */
 int __must_check regulator_enable(struct regulator *regulator);
 int regulator_disable(struct regulator *regulator);
+bool regulator_has_enable_vote(struct regulator *regulator);
 int regulator_force_disable(struct regulator *regulator);
 int regulator_is_enabled(struct regulator *regulator);
 int regulator_disable_deferred(struct regulator *regulator, int ms);
@@ -418,6 +419,11 @@ static inline int regulator_enable(struct regulator *regulator)
 static inline int regulator_disable(struct regulator *regulator)
 {
 	return 0;
+}
+
+static inline bool regulator_has_enable_vote(struct regulator *regulator)
+{
+	return false;
 }
 
 static inline int regulator_force_disable(struct regulator *regulator)
