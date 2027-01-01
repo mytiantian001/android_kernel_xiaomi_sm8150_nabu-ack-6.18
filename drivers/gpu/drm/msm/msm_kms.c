@@ -392,6 +392,7 @@ void msm_drm_kms_post_init(struct device *dev)
 
 	drm_kms_helper_poll_init(ddev);
 	drm_client_setup(ddev, NULL);
+	msm_boot_splash_init(ddev);
 	if (IS_ENABLED(CONFIG_DRM_MSM_DSI))
 		msm_dsi_manager_dfps_sysfs(ddev, true);
 }

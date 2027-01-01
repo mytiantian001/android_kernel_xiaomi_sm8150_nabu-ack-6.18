@@ -129,27 +129,27 @@ static const struct backlight_ops ktz8866_backlight_ops = {
 };
 
 
-static void ktz8866_init(struct ktz8866 *ktz)
+static void ktz8866_init(struct ktz8866 *ktz, bool keep_on)
 {
 	unsigned int val = 0;
+	unsigned int en_mask;
 
 	/*
 	 * Match the vendor configuration for this panel.
-	 * BL_CFG1: OVP 26.4 V + exponential brightness mapping.  Upstream
-	 * never wrote this register, leaving the chip on its reset value -
-	 * with an OVP below what the LED strings need, the boost converter
-	 * hiccups periodically and the backlight shows a slow, even
-	 * brightness ripple (most visible at 60 Hz).
+	 * BL_CFG1: OVP 26.4 V + linear brightness mapping (BIT 3).
 	 * PWM_RAMP_TIME / full-scale current: vendor sets 23 mA here.
 	 */
 	ktz8866_write(ktz, BL_CFG1, 0x3b); /* OVP 26.4V + linear mapping (BIT 3) */
 	ktz8866_write(ktz, PWM_RAMP_TIME, 0xB1);
 
 	if (!of_property_read_u32(ktz->client->dev.of_node, "current-num-sinks", &val))
-		ktz8866_write(ktz, BL_EN, BIT(val) - 1);
+		en_mask = BIT(val) - 1;
 	else
 		/* Enable all 6 current sinks if the number of current sinks isn't specified. */
-		ktz8866_write(ktz, BL_EN, BIT(6) - 1);
+		en_mask = BIT(6) - 1;
+	if (keep_on)
+		en_mask |= BL_EN_BIT;
+	ktz8866_write(ktz, BL_EN, en_mask);
 
 	if (!of_property_read_u32(ktz->client->dev.of_node, "kinetic,current-ramp-delay-ms", &val)) {
 		if (val <= 128)
@@ -199,12 +199,31 @@ static int ktz8866_probe(struct i2c_client *client)
 	if (IS_ERR(ktz->enable_gpio))
 		return PTR_ERR(ktz->enable_gpio);
 
+	unsigned int bl_en = 0, lsb = 0, msb = 0, cur_brt = 0;
+	bool abl_on = false;
+
+	if (!regmap_read(ktz->regmap, BL_EN, &bl_en) &&
+	    !regmap_read(ktz->regmap, BL_BRT_LSB, &lsb) &&
+	    !regmap_read(ktz->regmap, BL_BRT_MSB, &msb)) {
+		cur_brt = ((msb & 0xff) << 3) | (lsb & 0x7);
+		if ((bl_en & BL_EN_BIT) && cur_brt > 0)
+			abl_on = true;
+	}
+
 	memset(&props, 0, sizeof(props));
 	props.type = BACKLIGHT_RAW;
 	props.max_brightness = MAX_BRIGHTNESS;
-	props.brightness = DEFAULT_BRIGHTNESS;
-	props.power = BACKLIGHT_POWER_OFF;
 	props.scale = BACKLIGHT_SCALE_LINEAR;
+	if (abl_on) {
+		ktz->led_on = true;
+		props.brightness = clamp(cur_brt, 1u, (unsigned int)MAX_BRIGHTNESS);
+		props.power = BACKLIGHT_POWER_ON;
+		dev_info(&client->dev, "preserving ABL backlight (brightness=%u)\n",
+			 props.brightness);
+	} else {
+		props.brightness = DEFAULT_BRIGHTNESS;
+		props.power = BACKLIGHT_POWER_OFF;
+	}
 
 	backlight_dev = devm_backlight_device_register(&client->dev, "panel0-backlight",
 					&client->dev, ktz, &ktz8866_backlight_ops, &props);
@@ -212,10 +231,11 @@ static int ktz8866_probe(struct i2c_client *client)
 		return dev_err_probe(&client->dev, PTR_ERR(backlight_dev),
 				"failed to register backlight device\n");
 
-	ktz8866_init(ktz);
+	ktz8866_init(ktz, abl_on);
 
 	i2c_set_clientdata(client, backlight_dev);
-	backlight_update_status(backlight_dev);
+	if (!abl_on)
+		backlight_update_status(backlight_dev);
 
 	return 0;
 }

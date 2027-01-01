@@ -288,4 +288,7 @@ int msm_dsi_manager_dfps_pen(struct drm_device *dev, u32 fps);
  */
 #define MSM_DSI_MSG_SKIP_VIDEO_WAIT	BIT(2)
 
+void msm_boot_splash_init(struct drm_device *ddev);
+void msm_boot_splash_on_commit(struct drm_atomic_state *state);
+
 #endif /* __MSM_KMS_H__ */

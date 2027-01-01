@@ -365,6 +365,7 @@ fallback:
 
 	drm_atomic_helper_commit_hw_done(state);
 	drm_atomic_helper_cleanup_planes(dev, state);
+	msm_boot_splash_on_commit(state);
 
 	trace_msm_atomic_commit_tail_finish(async, crtc_mask);
 }
