@@ -1379,7 +1379,9 @@ static struct msm_display_topology dpu_crtc_get_topology(
 	else
 		topology.num_lm = 1;
 
-	if (crtc_state->ctm)
+	if (crtc_state->ctm ||
+	    (dpu_kms->catalog->dspp_count >= topology.num_lm &&
+	     !topology.cwb_enabled))
 		topology.num_dspp = topology.num_lm;
 
 	return topology;
@@ -1471,6 +1473,17 @@ int dpu_crtc_check_mode_changed(struct drm_crtc_state *old_crtc_state,
 	if ((clone_mode_requested && !clone_mode_enabled) ||
 	    (!clone_mode_requested && clone_mode_enabled))
 		new_crtc_state->mode_changed = true;
+
+	if ((old_crtc_state->ctm && !new_crtc_state->ctm) ||
+	    (!old_crtc_state->ctm && new_crtc_state->ctm)) {
+		struct dpu_crtc_state *old_cstate = to_dpu_crtc_state(old_crtc_state);
+		bool has_dspp = old_cstate->num_mixers > 0 &&
+				old_cstate->mixers[0].hw_dspp != NULL;
+		if (!has_dspp) {
+			new_crtc_state->mode_changed = true;
+			new_crtc_state->state->allow_modeset = true;
+		}
+	}
 
 	/* Remember forced modesets before the DRM helpers compare timings. */
 	to_dpu_crtc_state(new_crtc_state)->dfps_candidate =

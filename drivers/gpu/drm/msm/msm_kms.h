@@ -290,5 +290,7 @@ int msm_dsi_manager_dfps_pen(struct drm_device *dev, u32 fps);
 
 void msm_boot_splash_init(struct drm_device *ddev);
 void msm_boot_splash_on_commit(struct drm_atomic_state *state);
+void msm_boot_splash_suppress_blank(struct drm_atomic_state *state);
+bool msm_boot_splash_is_active(void);
 
 #endif /* __MSM_KMS_H__ */

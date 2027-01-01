@@ -102,17 +102,32 @@ static unsigned int ktz8866_map(unsigned int b)
 	return clamp(v, 1u, (unsigned int)MAX_BRIGHTNESS);
 }
 
+#if IS_ENABLED(CONFIG_DRM_MSM)
+extern bool msm_boot_splash_is_active(void);
+#else
+static inline bool msm_boot_splash_is_active(void) { return false; }
+#endif
+
 static int ktz8866_backlight_update_status(struct backlight_device *backlight_dev)
 {
 	struct ktz8866 *ktz = bl_get_data(backlight_dev);
 	unsigned int brightness = backlight_get_brightness(backlight_dev);
 
+	if (brightness == 0 && system_state == SYSTEM_RUNNING &&
+	    msm_boot_splash_is_active()) {
+		dev_info_once(&ktz->client->dev,
+			      "preserving backlight during boot splash handoff\n");
+		return 0;
+	}
+
 	if (!ktz->led_on && brightness > 0) {
 		ktz8866_update_bits(ktz, BL_EN, BL_EN_BIT, BL_EN_BIT);
 		ktz->led_on = true;
-	} else if (brightness == 0) {
+		dev_info(&ktz->client->dev, "backlight on (brightness=%u)\n", brightness);
+	} else if (ktz->led_on && brightness == 0) {
 		ktz8866_update_bits(ktz, BL_EN, BL_EN_BIT, 0);
 		ktz->led_on = false;
+		dev_info(&ktz->client->dev, "backlight off\n");
 	}
 
 	/* Set brightness (default linear 0..2047, optional curve=1) */

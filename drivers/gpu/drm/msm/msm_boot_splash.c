@@ -11,12 +11,15 @@
 #include <linux/atomic.h>
 #include <linux/io.h>
 #include <linux/iosys-map.h>
+#include <linux/jiffies.h>
+#include <linux/kernel.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/slab.h>
 #include <linux/workqueue.h>
 
 #include <drm/drm_atomic.h>
+#include <drm/drm_atomic_uapi.h>
 #include <drm/drm_client.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_fourcc.h>
@@ -34,6 +37,78 @@ struct msm_boot_splash {
 };
 
 static struct msm_boot_splash *g_active_splash;
+static unsigned long g_splash_suppress_until;
+
+bool msm_boot_splash_is_active(void)
+{
+	if (!READ_ONCE(g_active_splash) || system_state != SYSTEM_RUNNING)
+		return false;
+	if (time_after(jiffies, READ_ONCE(g_splash_suppress_until)))
+		return false;
+	return true;
+}
+EXPORT_SYMBOL_GPL(msm_boot_splash_is_active);
+
+void msm_boot_splash_suppress_blank(struct drm_atomic_state *state)
+{
+	struct msm_boot_splash *splash = READ_ONCE(g_active_splash);
+	struct drm_crtc *crtc;
+	struct drm_crtc_state *old_crtc_state, *new_crtc_state;
+	struct drm_connector *conn;
+	struct drm_connector_state *old_conn_state, *new_conn_state;
+	struct drm_plane *plane;
+	struct drm_plane_state *old_plane_state, *new_plane_state;
+	bool suppressed = false;
+	int i;
+
+	if (likely(!splash) || system_state != SYSTEM_RUNNING)
+		return;
+	if (time_after(jiffies, READ_ONCE(g_splash_suppress_until)))
+		return;
+
+	for_each_new_plane_in_state(state, plane, new_plane_state, i) {
+		if (new_plane_state->fb && new_plane_state->fb != splash->fb)
+			return;
+	}
+
+	for_each_oldnew_crtc_in_state(state, crtc, old_crtc_state, new_crtc_state, i) {
+		if (old_crtc_state->active && !new_crtc_state->active) {
+			new_crtc_state->active = true;
+			if (!new_crtc_state->enable) {
+				new_crtc_state->enable = true;
+				if (drm_atomic_set_mode_for_crtc(new_crtc_state, &old_crtc_state->mode))
+					return;
+			}
+			suppressed = true;
+		}
+	}
+
+	if (suppressed) {
+		for_each_oldnew_connector_in_state(state, conn, old_conn_state, new_conn_state, i) {
+			if (old_conn_state->crtc && !new_conn_state->crtc)
+				if (drm_atomic_set_crtc_for_connector(new_conn_state, old_conn_state->crtc))
+					return;
+		}
+		drm_info_once(state->dev,
+			      "boot_splash: suppressed early blank during userspace handoff\n");
+	}
+
+	for_each_oldnew_plane_in_state(state, plane, old_plane_state, new_plane_state, i) {
+		if (old_plane_state->fb == splash->fb && !new_plane_state->fb) {
+			if (!drm_atomic_set_crtc_for_plane(new_plane_state, old_plane_state->crtc)) {
+				drm_atomic_set_fb_for_plane(new_plane_state, splash->fb);
+				new_plane_state->src_x = old_plane_state->src_x;
+				new_plane_state->src_y = old_plane_state->src_y;
+				new_plane_state->src_w = old_plane_state->src_w;
+				new_plane_state->src_h = old_plane_state->src_h;
+				new_plane_state->crtc_x = old_plane_state->crtc_x;
+				new_plane_state->crtc_y = old_plane_state->crtc_y;
+				new_plane_state->crtc_w = old_plane_state->crtc_w;
+				new_plane_state->crtc_h = old_plane_state->crtc_h;
+			}
+		}
+	}
+}
 
 static void msm_boot_splash_cleanup_work(struct work_struct *work)
 {
@@ -196,6 +271,8 @@ void msm_boot_splash_init(struct drm_device *ddev)
 		goto err_fb;
 	}
 
+	WRITE_ONCE(g_splash_suppress_until, jiffies + msecs_to_jiffies(30000));
+	smp_wmb();
 	xchg(&g_active_splash, splash);
 	drm_info(ddev, "boot_splash: ABL splash handed off (%ux%u@%dHz, %s)\n",
 		 w, h, drm_mode_vrefresh(mode), is_24bit ? "BGR888" : "XRGB8888");
