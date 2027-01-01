@@ -2757,9 +2757,21 @@ static const struct of_device_id fg_match_id_table[] = {
 };
 MODULE_DEVICE_TABLE(of, fg_match_id_table);
 
+static void qcom_fg_shutdown(struct platform_device *pdev)
+{
+	struct qcom_fg_chip *chip = platform_get_drvdata(pdev);
+
+	if (!chip)
+		return;
+	cancel_delayed_work_sync(&chip->soc_work);
+	if (chip->chg_psy)
+		cancel_delayed_work_sync(&chip->status_changed_work);
+}
+
 static struct platform_driver qcom_fg_driver = {
 	.probe = qcom_fg_probe,
 	.remove = qcom_fg_remove,
+	.shutdown = qcom_fg_shutdown,
 	.driver = {
 		.name = "qcom-fg",
 		.of_match_table = fg_match_id_table,

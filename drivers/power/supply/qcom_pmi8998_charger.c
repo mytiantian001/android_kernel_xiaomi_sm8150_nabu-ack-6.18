@@ -575,6 +575,9 @@ struct smb2_chip {
 	bool owns_typec;
 	bool cp_active;
 	bool cp_requested;
+	bool cp_awake;
+	bool shutting_down;
+	unsigned long icl_uevent_jiffies;
 	bool cp_pd;
 	bool cp_pps;
 	unsigned int cp_pps_vbus_uv;
@@ -1473,6 +1476,9 @@ static void smb2_status_change_work(struct work_struct *work)
 
 	chip = container_of(work, struct smb2_chip, status_change_work.work);
 
+	if (READ_ONCE(chip->shutting_down))
+		return;
+
 	smb2_get_prop_usb_online(chip, &usb_online);
 	if (usb_online && !chip->owns_typec && chip->tcpm_psy) {
 		union power_supply_propval tv = { };
@@ -1533,6 +1539,9 @@ static void smb2_status_change_work(struct work_struct *work)
 	 * already settled for this plug session; extra typec/tx_sig events
 	 * otherwise force ~1.5s re-runs and stall USB/ADB recognition.
 	 */
+	if (READ_ONCE(chip->cp_active) || READ_ONCE(chip->cp_requested))
+		return;
+
 	if (chip->apsd_sdp_done) {
 		power_supply_changed(chip->chg_psy);
 		return;
@@ -1636,7 +1645,9 @@ static void smb2_status_change_work(struct work_struct *work)
 	 * active PC USB (ADB/MTP) sessions every ~2s. (-EAGAIN is already
 	 * retried above when APSD has not settled yet.) */
 	chip->apsd_retries = 0;
-	if (charger_type == POWER_SUPPLY_USB_TYPE_SDP)
+	if (charger_type == POWER_SUPPLY_USB_TYPE_SDP ||
+	    charger_type == POWER_SUPPLY_USB_TYPE_CDP ||
+	    charger_type == POWER_SUPPLY_USB_TYPE_DCP)
 		chip->apsd_sdp_done = true;
 
 	power_supply_changed(chip->chg_psy);
@@ -2051,9 +2062,15 @@ static irqreturn_t smb2_handle_usb_plugin(int irq, void *data)
 static irqreturn_t smb2_handle_usb_icl_change(int irq, void *data)
 {
 	struct smb2_chip *chip = data;
+	unsigned long now = jiffies;
 
-	power_supply_changed(chip->chg_psy);
-
+	if (READ_ONCE(chip->shutting_down))
+		return IRQ_HANDLED;
+	if (!chip->icl_uevent_jiffies ||
+	    time_after_eq(now, chip->icl_uevent_jiffies + msecs_to_jiffies(1000))) {
+		chip->icl_uevent_jiffies = now;
+		power_supply_changed(chip->chg_psy);
+	}
 	return IRQ_HANDLED;
 }
 
@@ -2553,12 +2570,22 @@ static int smb2_tcpm_psy_notify(struct notifier_block *nb, unsigned long ev, voi
 {
 	struct smb2_chip *chip = container_of(nb, struct smb2_chip, tcpm_nb);
 	struct power_supply *psy = data;
+	union power_supply_propval tv = { };
+	int tcpm_online = -1;
+
+	if (READ_ONCE(chip->shutting_down))
+		return NOTIFY_OK;
 	if (ev != PSY_EVENT_PROP_CHANGED || !psy || !psy->desc || !psy->desc->name)
 		return NOTIFY_OK;
 	if (strncmp(psy->desc->name, "tcpm-source-psy-", 16))
 		return NOTIFY_OK;
 	if (!chip->tcpm_psy)
 		chip->tcpm_psy = psy;
+	if (!power_supply_get_property(psy, POWER_SUPPLY_PROP_ONLINE, &tv))
+		tcpm_online = tv.intval;
+	if ((READ_ONCE(chip->cp_active) || READ_ONCE(chip->cp_requested)) &&
+	    tcpm_online != 0)
+		return NOTIFY_OK;
 	mod_delayed_work(system_wq, &chip->status_change_work, 0);
 	return NOTIFY_OK;
 }
@@ -2771,6 +2798,10 @@ static void smb2_cp_stop(struct smb2_chip *chip, const char *why)
 	} else {
 		smb2_cp_restore_5v(chip);
 	}
+	if (chip->cp_awake) {
+		pm_relax(chip->dev);
+		chip->cp_awake = false;
+	}
 }
 
 static int smb2_cp_start(struct smb2_chip *chip)
@@ -2964,6 +2995,10 @@ static int smb2_cp_start(struct smb2_chip *chip)
 
 	chip->cp_ibat_ua = 0;
 	WRITE_ONCE(chip->cp_active, true);
+	if (!chip->cp_awake) {
+		pm_stay_awake(chip->dev);
+		chip->cp_awake = true;
+	}
 	chip->cp_taper = 0;
 	power_supply_changed(chip->chg_psy);
 	smb2_notify_quick_charge_type(chip, false);
@@ -2981,6 +3016,9 @@ static void smb2_cp_work(struct work_struct *work)
 		container_of(work, struct smb2_chip, cp_work.work);
 	unsigned int vbus = 0;
 	int online = 0, ibat = 0, temp = 0, cap = 0, rc;
+
+	if (READ_ONCE(chip->shutting_down))
+		return;
 
 	if (!chip->cp_active) {
 		int type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
@@ -3654,14 +3692,22 @@ static int smb2_suspend(struct device *dev)
 {
 	struct smb2_chip *chip = dev_get_drvdata(dev);
 
-	if (!chip || !device_may_wakeup(dev))
+	if (!chip)
 		return 0;
 
-	/*
-	 * Arm the plug IRQ here, not in noirq: the PMIC bus is still healthy
-	 * in the device phase, and this keeps dev_pm_set_wake_irq()'s noirq
-	 * arming (which hangs the board on AC) out of the picture.
-	 */
+	if (READ_ONCE(chip->cp_active) || READ_ONCE(chip->cp_requested)) {
+		smb2_cp_stop(chip, "suspend");
+		chip->cp_failed = false;
+	}
+	cancel_delayed_work_sync(&chip->cp_work);
+	cancel_delayed_work_sync(&chip->jeita_work);
+	cancel_delayed_work_sync(&chip->status_change_work);
+	if (chip->owns_typec)
+		cancel_delayed_work_sync(&chip->typec_work);
+
+	if (!device_may_wakeup(dev))
+		return 0;
+
 	return enable_irq_wake(chip->cable_irq);
 }
 
@@ -3675,17 +3721,35 @@ static int smb2_resume(struct device *dev)
 	if (device_may_wakeup(dev))
 		disable_irq_wake(chip->cable_irq);
 
-	/*
-	 * Re-run the detection, but do not turn every resume into another
-	 * 9V probe on a plain 5V adapter: only a pump that was running is
-	 * allowed to restart.  A fresh plug clears the latch.
-	 */
-	if (chip->cp_active)
-		chip->cp_failed = false;
+	chip->apsd_sdp_done = false;
 	schedule_delayed_work(&chip->status_change_work,
 			      msecs_to_jiffies(200));
+	if (chip->owns_typec)
+		schedule_delayed_work(&chip->typec_work,
+				      msecs_to_jiffies(200));
 
 	return 0;
+}
+
+static void smb2_shutdown(struct platform_device *pdev)
+{
+	struct smb2_chip *chip = platform_get_drvdata(pdev);
+
+	if (!chip)
+		return;
+
+	WRITE_ONCE(chip->shutting_down, true);
+	cancel_delayed_work_sync(&chip->cp_work);
+	cancel_delayed_work_sync(&chip->jeita_work);
+	cancel_delayed_work_sync(&chip->status_change_work);
+	if (chip->owns_typec)
+		cancel_delayed_work_sync(&chip->typec_work);
+	if (READ_ONCE(chip->cp_active) || READ_ONCE(chip->cp_requested))
+		smb2_cp_stop(chip, "shutdown");
+	if (chip->cp_awake) {
+		pm_relax(chip->dev);
+		chip->cp_awake = false;
+	}
 }
 
 static const struct dev_pm_ops smb2_pm_ops = {
@@ -3695,6 +3759,7 @@ static const struct dev_pm_ops smb2_pm_ops = {
 
 static struct platform_driver qcom_spmi_smb2 = {
 	.probe = smb2_probe,
+	.shutdown = smb2_shutdown,
 	.driver = {
 		.name = "qcom-pmi8998/pm660-charger",
 		.of_match_table = smb2_match_id_table,

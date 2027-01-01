@@ -1534,7 +1534,8 @@ static int nt36523_disable(struct drm_panel *panel)
 	 * Notify touch driver synchronously before Display Off / Sleep In so
 	 * NT36523 TDDI accepts wakeup gesture mode (0x13) while still active.
 	 */
-	mi_drm_notifier_call_chain(MI_DRM_EARLY_EVENT_BLANK, &notifier_data);
+	if (system_state == SYSTEM_RUNNING)
+		mi_drm_notifier_call_chain(MI_DRM_EARLY_EVENT_BLANK, &notifier_data);
 
 	for (i = 0; i < DSI_NUM_MIN + pinfo->desc->is_dual_dsi; i++) {
 		struct mipi_dsi_multi_context dsi_ctx = { .dsi = pinfo->dsi[i]};
