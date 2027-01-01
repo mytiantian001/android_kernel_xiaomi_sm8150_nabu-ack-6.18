@@ -9,6 +9,7 @@
  */
 
 #include <linux/atomic.h>
+#include <linux/dma-buf.h>
 #include <linux/io.h>
 #include <linux/iosys-map.h>
 #include <linux/jiffies.h>
@@ -24,9 +25,11 @@
 #include <drm/drm_drv.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_framebuffer.h>
+#include <drm/drm_gem.h>
 #include <drm/drm_modes.h>
 #include <drm/drm_print.h>
 
+#include "msm_gem.h"
 #include "msm_kms.h"
 
 struct msm_boot_splash {
@@ -49,6 +52,63 @@ bool msm_boot_splash_is_active(void)
 }
 EXPORT_SYMBOL_GPL(msm_boot_splash_is_active);
 
+static bool msm_boot_splash_fb_is_blank(struct drm_framebuffer *fb)
+{
+	struct drm_gem_object *obj = fb->obj[0];
+	struct iosys_map map = IOSYS_MAP_INIT_VADDR(NULL);
+	bool is_dmabuf = false;
+	void *vaddr = NULL;
+	size_t size, start, end, off;
+	u64 first = 0;
+	bool linear = (fb->modifier == DRM_FORMAT_MOD_LINEAR);
+	bool blank = true;
+
+	if (!obj || obj->size < 65536)
+		return false;
+
+	if (obj->import_attach && obj->import_attach->dmabuf) {
+		if (dma_buf_vmap_unlocked(obj->import_attach->dmabuf, &map))
+			return false;
+		if (map.is_iomem || !map.vaddr) {
+			dma_buf_vunmap_unlocked(obj->import_attach->dmabuf, &map);
+			return false;
+		}
+		vaddr = map.vaddr;
+		is_dmabuf = true;
+	} else {
+		vaddr = msm_gem_get_vaddr(obj);
+		if (IS_ERR_OR_NULL(vaddr))
+			return false;
+	}
+
+	size = obj->size;
+	start = (size / 4) & ~7UL;
+	end = ((size * 3) / 4) & ~7UL;
+	first = *(const u64 *)((const u8 *)vaddr + start);
+
+	for (off = start; off + 8 <= end; off += 1024) {
+		u64 val = *(const u64 *)((const u8 *)vaddr + off);
+		if (linear) {
+			if ((val & 0x00ffffff00ffffffULL) != 0) {
+				blank = false;
+				break;
+			}
+		} else {
+			if (val != first) {
+				blank = false;
+				break;
+			}
+		}
+	}
+
+	if (is_dmabuf)
+		dma_buf_vunmap_unlocked(obj->import_attach->dmabuf, &map);
+	else
+		msm_gem_put_vaddr(obj);
+
+	return blank;
+}
+
 void msm_boot_splash_suppress_blank(struct drm_atomic_state *state)
 {
 	struct msm_boot_splash *splash = READ_ONCE(g_active_splash);
@@ -67,8 +127,14 @@ void msm_boot_splash_suppress_blank(struct drm_atomic_state *state)
 		return;
 
 	for_each_new_plane_in_state(state, plane, new_plane_state, i) {
-		if (new_plane_state->fb && new_plane_state->fb != splash->fb)
-			return;
+		if (new_plane_state->fb && new_plane_state->fb != splash->fb) {
+			if (!msm_boot_splash_fb_is_blank(new_plane_state->fb))
+				return;
+			drm_info_once(state->dev,
+				      "boot_splash: holding splash over blank userspace FB (fmt=%p4cc mod=0x%llx)\n",
+				      &new_plane_state->fb->format->format,
+				      new_plane_state->fb->modifier);
+		}
 	}
 
 	for_each_oldnew_crtc_in_state(state, crtc, old_crtc_state, new_crtc_state, i) {
@@ -94,7 +160,8 @@ void msm_boot_splash_suppress_blank(struct drm_atomic_state *state)
 	}
 
 	for_each_oldnew_plane_in_state(state, plane, old_plane_state, new_plane_state, i) {
-		if (old_plane_state->fb == splash->fb && !new_plane_state->fb) {
+		if (old_plane_state->fb == splash->fb &&
+		    new_plane_state->fb != splash->fb) {
 			if (!drm_atomic_set_crtc_for_plane(new_plane_state, old_plane_state->crtc)) {
 				drm_atomic_set_fb_for_plane(new_plane_state, splash->fb);
 				new_plane_state->src_x = old_plane_state->src_x;
