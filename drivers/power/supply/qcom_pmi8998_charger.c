@@ -674,6 +674,13 @@ static int smb2_get_prop_usb_online(struct smb2_chip *chip, int *val)
 
 	*val = (stat & P_PATH_USE_USBIN_BIT) &&
 	       (stat & P_PATH_VALID_INPUT_POWER_SOURCE_STS_BIT);
+	if (*val && !chip->owns_typec && chip->tcpm_psy) {
+		union power_supply_propval tv = { };
+		if (!power_supply_get_property(chip->tcpm_psy,
+					       POWER_SUPPLY_PROP_ONLINE, &tv) &&
+		    tv.intval == 0)
+			*val = 0;
+	}
 	return 0;
 }
 

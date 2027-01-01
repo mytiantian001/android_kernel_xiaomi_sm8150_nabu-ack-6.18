@@ -218,6 +218,9 @@ struct qcom_fg_chip {
 	 * gives charge_now at uAh resolution, which the 1 % capacity lacks.
 	 */
 	s32 charge_now_uah;
+	s32 charge_full_uah;
+	s64 charge_acc_uah;
+	int cycle_count;
 	s64 soc_last_ns;
 	int soc_pct;
 	struct delayed_work soc_work;
@@ -1235,7 +1238,9 @@ static enum power_supply_property qcom_fg_props[] = {
 	POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN,
 	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
 	POWER_SUPPLY_PROP_CHARGE_NOW,
+	POWER_SUPPLY_PROP_CHARGE_COUNTER,
 	POWER_SUPPLY_PROP_CHARGE_FULL,
+	POWER_SUPPLY_PROP_CYCLE_COUNT,
 	POWER_SUPPLY_PROP_ENERGY_NOW,
 	POWER_SUPPLY_PROP_ENERGY_FULL,
 	POWER_SUPPLY_PROP_HEALTH,
@@ -1347,10 +1352,15 @@ static int qcom_fg_get_property(struct power_supply *psy,
 		val->intval = chip->batt_info->charge_full_design_uah;
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_NOW:
+	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
 		val->intval = READ_ONCE(chip->charge_now_uah);
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_FULL:
-		val->intval = qcom_fg_design_uah(chip);
+		val->intval = READ_ONCE(chip->charge_full_uah) ?:
+			      qcom_fg_design_uah(chip);
+		break;
+	case POWER_SUPPLY_PROP_CYCLE_COUNT:
+		val->intval = READ_ONCE(chip->cycle_count);
 		break;
 	case POWER_SUPPLY_PROP_ENERGY_NOW:
 		/*
@@ -2273,6 +2283,24 @@ static s32 qcom_fg_design_uah(struct qcom_fg_chip *chip)
 	return 8720000;		/* nabu: 8720 mAh */
 }
 
+static void qcom_fg_update_learned_cap(struct qcom_fg_chip *chip)
+{
+	s32 design = qcom_fg_design_uah(chip);
+	u8 raw[2] = { };
+	u16 mah;
+
+	if (chip->ops == &ops_fg_gen4 &&
+	    !qcom_fg_gen4_sram_read(chip, FG4_ACT_BATT_CAP_WORD, 0, raw, 2)) {
+		mah = raw[0] | ((u16)raw[1] << 8);
+		if (mah >= 3000 && mah <= 12000) {
+			WRITE_ONCE(chip->charge_full_uah, (s32)mah * 1000);
+			return;
+		}
+	}
+	if (!READ_ONCE(chip->charge_full_uah))
+		WRITE_ONCE(chip->charge_full_uah, design);
+}
+
 /*
  * nabu: integrate the battery current every 30 s and pull the result back
  * towards the gauge's monotonic SOC, quickly when the battery rests and gently
@@ -2293,10 +2321,18 @@ static void qcom_fg_soc_update(struct qcom_fg_chip *chip)
 
 	if (dt_ns > 0 && dt_ns <= 120 * NSEC_PER_SEC &&
 	    !chip->ops->get_current(chip, &cur_ua)) {
-		/* get_current() reports positive while discharging */
-		charge -=
-			(s32)((s64)cur_ua * dt_ns / (3600LL * NSEC_PER_SEC));
+		s32 d = (s32)((s64)cur_ua * dt_ns / (3600LL * NSEC_PER_SEC));
+		charge -= d;
+		if (d < 0) {
+			chip->charge_acc_uah += -d;
+			if (chip->charge_acc_uah >= design) {
+				chip->charge_acc_uah -= design;
+				WRITE_ONCE(chip->cycle_count,
+					   READ_ONCE(chip->cycle_count) + 1);
+			}
+		}
 	}
+	qcom_fg_update_learned_cap(chip);
 
 	if (qcom_fg_get_capacity_hw(chip, &hw_pct)) {
 		pct = READ_ONCE(chip->soc_pct);
@@ -2325,14 +2361,14 @@ static void qcom_fg_soc_work(struct work_struct *work)
 
 static void qcom_fg_soc_init(struct qcom_fg_chip *chip)
 {
-	s32 design = qcom_fg_design_uah(chip);
 	int pct = 50;
 
 	if (qcom_fg_get_capacity_hw(chip, &pct))
 		pct = 50;
 
 	pct = clamp(pct, 0, 100);
-	WRITE_ONCE(chip->charge_now_uah, (s32)((s64)design * pct / 100));
+	qcom_fg_update_learned_cap(chip);
+	WRITE_ONCE(chip->charge_now_uah, (s32)((s64)READ_ONCE(chip->charge_full_uah) * pct / 100));
 	chip->soc_last_ns = ktime_get_boottime_ns();
 	WRITE_ONCE(chip->soc_pct, pct);
 

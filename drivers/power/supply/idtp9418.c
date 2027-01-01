@@ -1272,8 +1272,8 @@ static int idtp9418_probe(struct i2c_client *client)
 	if (!psy_desc)
 		return -ENOMEM;
 	psy_desc->name = IDT_DRIVER_NAME;
-	/* This supply reports the pen battery. Power flows out of the tablet. */
-	psy_desc->type = POWER_SUPPLY_TYPE_BATTERY;
+	/* Report as wireless so Android/DevCheck don't mistake pen coil for main battery. */
+	psy_desc->type = POWER_SUPPLY_TYPE_WIRELESS;
 	psy_desc->properties = idtp9418_props;
 	psy_desc->num_properties = ARRAY_SIZE(idtp9418_props);
 	psy_desc->get_property = idtp9418_get_property;
